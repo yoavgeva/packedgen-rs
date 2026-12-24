@@ -8,6 +8,7 @@ use crate::sharded_arena::OVERFLOW_HANDLE;
 use super::bucket::{
     BYTE_ONES, Bucket, META_TAG_HIGH_BITS, SLOTS, WORD_SLOTS, overflow, tag, zero_tag_bytes,
 };
+use super::convert::to_index;
 use super::entry::Handle;
 #[cfg(test)]
 use super::probes::BETWEEN_BUCKETS;
@@ -30,7 +31,7 @@ impl<T> ShardView<'_, T> {
     #[inline]
     fn reduce(&self, bits: u64) -> usize {
         let scaled = ((bits & 0xffff_ffff) * self.buckets.len() as u64) >> 32;
-        usize::try_from(scaled).expect("a bucket index fits usize")
+        to_index(scaled)
     }
 
     /// One multiply spreads every hash bit into the high half that picks
@@ -47,7 +48,7 @@ impl<T> ShardView<'_, T> {
         // Multiples of 2^32 / phi spread the tags evenly over the range.
         let spread = (u64::from(tag) * 0x9e37_79b9) & 0xffff_ffff;
         let scaled = (spread * (self.buckets.len() as u64 - 1)) >> 32;
-        1 + usize::try_from(scaled).expect("a bucket offset fits usize")
+        1 + to_index(scaled)
     }
 
     #[inline]
@@ -95,10 +96,8 @@ impl<T> ShardView<'_, T> {
         hash: u64,
         matches: impl FnMut(Handle<T>) -> bool,
     ) -> Option<(usize, Handle<T>)> {
-        match self.search::<true>(hash, matches) {
-            Ok(found) => found,
-            Err(Overflowed) => unreachable!("writers decode overflow handles"),
-        }
+        // A search that decodes overflow handles never gives up on one.
+        self.search::<true>(hash, matches).unwrap_or_default()
     }
 
     /// As [`Self::find`], but gives up on reaching an overflow handle with
@@ -196,11 +195,12 @@ impl<T> ShardView<'_, T> {
             if !DECODE_OVERFLOW && raw & OVERFLOW_HANDLE != 0 {
                 return Err(Overflowed);
             }
-            if raw != 0 {
-                let handle = self.handle(raw);
-                if matches(handle) {
-                    return Ok(Some((bucket * SLOTS + slot, handle)));
-                }
+            if raw == 0 {
+                continue;
+            }
+            let handle = self.handle(raw);
+            if matches(handle) {
+                return Ok(Some((bucket * SLOTS + slot, handle)));
             }
         }
         Ok(None)

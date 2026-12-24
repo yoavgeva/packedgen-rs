@@ -1,5 +1,7 @@
 //! The main area's CLOCK queue, a ring compacted a chunk at a time.
 
+use super::convert::narrow;
+
 /// Main-area keys in the order they entered it, as `slot << 8 |
 /// generation`, in a ring sized for the queue's limit. Stale records
 /// (removed, replaced by another key, or moved) are skipped when popped.
@@ -91,7 +93,7 @@ impl MainQueue {
             return None;
         }
         let record = self.records[self.head as usize];
-        self.head = u32::try_from(self.index(1)).expect("a main queue index fits u32");
+        self.head = narrow(self.index(1));
         self.len -= 1;
         self.cursor = self.cursor.saturating_sub(1);
         self.settle();
@@ -137,8 +139,7 @@ impl MainQueue {
     #[inline]
     pub(super) fn settle(&mut self) -> bool {
         if self.cursor == 0 {
-            self.head =
-                u32::try_from(self.index(self.gap as usize)).expect("a main queue index fits u32");
+            self.head = narrow(self.index(self.gap as usize));
             self.gap = 0;
         }
         if self.cursor == self.len {

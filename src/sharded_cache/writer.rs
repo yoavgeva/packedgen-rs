@@ -9,6 +9,7 @@ use parking_lot::MutexGuard;
 
 use crate::sharded_arena::{prefetch, prefetch_write};
 
+use super::convert::low_half;
 use super::filters::Filters;
 use super::listener::RemovalCause;
 use super::main_queue::MainQueue;
@@ -77,7 +78,7 @@ pub(super) struct Probationary {
 /// The half of `hash` a probationary record keeps.
 #[inline]
 pub(super) fn ghost_half(hash: u64) -> u32 {
-    u32::try_from(hash & 0xffff_ffff).expect("a half fits u32")
+    low_half(hash)
 }
 
 /// A shard's writer state under its lock, with the counts kept beside it.
@@ -282,11 +283,9 @@ impl LockedShard<'_> {
         } else {
             if self.probation.len() >= self.filters.probation_record_limit() {
                 // An overflowing record's key joins the main area.
-                let overflow = self
-                    .probation
-                    .pop_front()
-                    .expect("probation is at its limit");
-                self.enter_main(shard, overflow.record);
+                if let Some(overflow) = self.probation.pop_front() {
+                    self.enter_main(shard, overflow.record);
+                }
             }
             self.probation.push_back(Probationary {
                 hash: ghost_half(hash),

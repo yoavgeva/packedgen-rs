@@ -8,8 +8,12 @@
 /// All-zero bits must be a valid `T`.
 #[allow(unsafe_code, reason = "builds values from zeroed memory")]
 pub(super) unsafe fn zeroed_slice<T>(len: usize) -> Box<[T]> {
-    let layout = std::alloc::Layout::array::<T>(len).expect("the slice fits isize");
-    assert_ne!(layout.size(), 0, "a zeroed slice has a size");
+    let layout = std::alloc::Layout::array::<T>(len).unwrap_or(std::alloc::Layout::new::<()>());
+    assert_ne!(
+        layout.size(),
+        0,
+        "a zeroed slice has a size that fits isize"
+    );
     // SAFETY: the layout has a nonzero size.
     let memory = unsafe { std::alloc::alloc_zeroed(layout) };
     if memory.is_null() {

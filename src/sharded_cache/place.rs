@@ -6,6 +6,8 @@ use std::sync::atomic::Ordering;
 use crate::sharded_arena::{OVERFLOW_HANDLE, prefetch, prefetch_write};
 
 use super::bucket::{DISPLACED_SHIFT, META_GENERATION_SHIFT, SLOTS, TAG_MASK, WORD_SLOTS, tag};
+use super::builder::MAX_SHARD_SLOTS;
+use super::convert::narrow;
 use super::entry::Handle;
 #[cfg(test)]
 use super::probes::{BETWEEN_RELOCATION_STEPS, EVICTION_PREFETCHES};
@@ -49,7 +51,7 @@ impl<T> ShardView<'_, T> {
         #[cfg(test)]
         EVICTION_PREFETCHES.with(|count| count.set(count.get() + 1));
         if let Some(next) = writer.probation.front() {
-            let slot = usize::try_from(next.record >> 8).expect("a slot fits usize");
+            let slot = (next.record >> 8) as usize;
             prefetch_write(self.buckets.as_ptr().wrapping_add(slot / SLOTS));
             // The record may be stale; only a region handle decodes without
             // reading anything.
@@ -83,15 +85,15 @@ impl<T> ShardView<'_, T> {
     #[inline]
     pub(super) fn record(&self, slot: usize) -> u32 {
         let generation = self.bucket(slot).generation(slot % SLOTS);
-        let slot = u32::try_from(slot).expect("shard slots fit 24 bits");
-        (slot << 8) | u32::from(generation)
+        debug_assert!(slot < MAX_SHARD_SLOTS, "shard slots fit 24 bits");
+        (narrow(slot) << 8) | u32::from(generation)
     }
 
     /// The slot a main-queue record names, if it still holds the key the
     /// record was made for.
     #[inline]
     pub(super) fn live_record(&self, record: u32) -> Option<usize> {
-        let slot = usize::try_from(record >> 8).expect("a slot fits usize");
+        let slot = (record >> 8) as usize;
         self.is_live(record).then_some(slot)
     }
 
@@ -99,7 +101,7 @@ impl<T> ShardView<'_, T> {
     /// tested without branching on the answer.
     #[inline]
     pub(super) fn is_live(&self, record: u32) -> bool {
-        let slot = usize::try_from(record >> 8).expect("a slot fits usize");
+        let slot = (record >> 8) as usize;
         if slot >= self.buckets.len() * SLOTS {
             return false;
         }
@@ -111,7 +113,7 @@ impl<T> ShardView<'_, T> {
     /// Prefetches the bucket of `record`'s slot.
     #[inline]
     pub(super) fn prefetch_record(&self, record: u32) {
-        let slot = usize::try_from(record >> 8).expect("a slot fits usize");
+        let slot = (record >> 8) as usize;
         prefetch(self.buckets.as_ptr().wrapping_add(slot / SLOTS));
     }
 

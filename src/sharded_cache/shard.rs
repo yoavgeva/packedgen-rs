@@ -214,7 +214,6 @@ pub(super) fn weight_share(total: u64, shards: usize, index: usize) -> u64 {
     if total == u64::MAX {
         return u64::MAX;
     }
-    let shards = u64::try_from(shards).expect("the shard count fits u64");
-    let index = u64::try_from(index).expect("a shard index fits u64");
+    let (shards, index) = (shards as u64, index as u64);
     total / shards + u64::from(index < total % shards)
 }

@@ -23,6 +23,7 @@
 mod bucket;
 mod builder;
 mod clear;
+mod convert;
 mod entry;
 mod evict;
 mod expiry;
@@ -73,6 +74,7 @@ use parking_lot::Mutex;
 use crate::DefaultHashBuilder;
 use crate::sharded_arena::{Epochs, RetiredSlots, SlotStore, drop_value};
 use bucket::Bucket;
+use convert::to_index;
 use flight::FlightLane;
 use shard::{Shard, ShardView};
 use stats::StatStripe;
@@ -199,7 +201,7 @@ where
         let spread = hash.wrapping_mul(0xd6e8_feb8_6659_fd93);
         // `checked_shr` keeps the single-shard shift of 64 in range.
         let shard = spread.checked_shr(self.shard_shift).unwrap_or(0);
-        usize::try_from(shard).expect("a shard index fits usize")
+        to_index(shard)
     }
 
     /// The key's shard, found from the hash without loading the shard.
@@ -228,15 +230,13 @@ impl<K, V, W, S, L> Drop for ShardedCache<K, V, W, S, L> {
         // Exclusive access: no pin exists, so every published value can be
         // dropped now; the retired queues drop theirs, and the slot store
         // frees the chunks, when their fields drop.
-        for bucket in &self.table {
-            for handle in &bucket.handles {
-                let raw = handle.load(Ordering::Relaxed);
-                if raw != 0 {
-                    // SAFETY: a published slot holds an initialized value,
-                    // each slot is published once, and nothing reaches it
-                    // after this exclusive drop.
-                    unsafe { drop_value(self.slots.slot(raw)) };
-                }
+        for handle in self.table.iter().flat_map(|bucket| &bucket.handles) {
+            let raw = handle.load(Ordering::Relaxed);
+            if raw != 0 {
+                // SAFETY: a published slot holds an initialized value,
+                // each slot is published once, and nothing reaches it
+                // after this exclusive drop.
+                unsafe { drop_value(self.slots.slot(raw)) };
             }
         }
     }

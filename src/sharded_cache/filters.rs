@@ -1,5 +1,7 @@
 //! A shard's memory of the keys it evicted, which sizes its probation.
 
+use super::convert::{narrow, to_index};
+
 /// Entries a returning key the ghost's current generation remembers adds to
 /// the probation target.
 pub(super) const PROBATION_GROWTH: usize = 1;
@@ -72,11 +74,10 @@ impl Filters {
             lines: (0..ghost_lines + main_lines)
                 .map(|_| FilterLine([0; GHOST_GENERATIONS]))
                 .collect(),
-            main_words: u32::try_from(main_words).expect("a shard's main filter fits u32 words"),
+            main_words: narrow(main_words),
             ghost_remembered: 0,
             main_remembered: 0,
-            probation_target: u32::try_from(probation_target)
-                .expect("a shard's probation target fits u32"),
+            probation_target: narrow(probation_target),
         }
     }
 
@@ -121,7 +122,7 @@ impl Filters {
     /// `n` scaled by the fraction `mixed`'s high half picks.
     #[inline]
     pub(super) fn pick(mixed: u64, n: usize) -> usize {
-        usize::try_from(((mixed >> 32) * n as u64) >> 32).expect("a filter index fits usize")
+        to_index(((mixed >> 32) * n as u64) >> 32)
     }
 
     /// The line of `hash`'s ghost words.
@@ -165,7 +166,7 @@ impl Filters {
         } else {
             return remembered;
         };
-        self.probation_target = u32::try_from(target).expect("a probation target fits u32");
+        self.probation_target = narrow(target);
         remembered
     }
 
@@ -193,7 +194,7 @@ impl Filters {
             }
         }
         if remembered == generation {
-            self.ghost_remembered = u32::try_from(next).expect("a generation index fits u32");
+            self.ghost_remembered = narrow(next);
         }
     }
 

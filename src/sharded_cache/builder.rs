@@ -26,7 +26,7 @@ const MIN_SHARD_CAPACITY: usize = 64;
 /// splitting the cache further leaves hit ratios unchanged.
 const WIDE_SHARD_CAPACITY: usize = 256;
 /// Main-queue records encode a slot in 24 bits.
-const MAX_SHARD_SLOTS: usize = 1 << 24;
+pub(super) const MAX_SHARD_SLOTS: usize = 1 << 24;
 /// Slab region slots beyond the entry limit, for entries removed but not
 /// yet reclaimed: well past what reclamation trails by on one thread, about
 /// a hundred while few threads have claimed reader shards.

@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use super::convert::{low_half, to_index};
 #[cfg(test)]
 use super::probes::{SKETCH_ESTIMATES, SKETCH_LOADS, SKETCH_PLACEMENTS};
 use super::zeroed::zeroed_slice;
@@ -91,8 +92,7 @@ impl FrequencySketch {
 
     #[inline]
     pub(super) fn line_index(&self, mixed: u64) -> usize {
-        usize::try_from(((mixed >> 32) * self.in_use() as u64) >> 32)
-            .expect("a sketch line index fits usize")
+        to_index(((mixed >> 32) * self.in_use() as u64) >> 32)
     }
 
     /// The lines counters are placed in.
@@ -120,15 +120,11 @@ impl FrequencySketch {
     pub(super) fn counters(&self, hash: u64) -> [SketchCounter; 2] {
         let mixed = Self::mixed(hash);
         let line = self.line_index(mixed);
-        let word = |shift: u32| {
-            usize::try_from((mixed >> shift) % SKETCH_WORDS_PER_LINE as u64)
-                .expect("a word index fits usize")
-        };
+        let word = |shift: u32| to_index((mixed >> shift) % SKETCH_WORDS_PER_LINE as u64);
         let first = word(8);
         // An odd distance flips the lowest bit, so the words differ.
         let second = first ^ (word(11) | 1);
-        let nibble =
-            |shift: u32| u32::try_from((mixed >> shift) % 16).expect("a nibble index fits u32") * 4;
+        let nibble = |shift: u32| low_half((mixed >> shift) % 16) * 4;
         [(line, first, nibble(0)), (line, second, nibble(4))]
     }
 
@@ -139,7 +135,7 @@ impl FrequencySketch {
 
     #[inline]
     pub(super) fn counter(&self, counter: SketchCounter) -> u8 {
-        u8::try_from((self.load(counter) >> counter.2) & 15).expect("a counter fits u8")
+        ((self.load(counter) >> counter.2) & 15).to_le_bytes()[0]
     }
 
     #[inline]
@@ -188,7 +184,7 @@ impl FrequencySketch {
             second_word + (u64::from(second_value == least) << second.2),
             Ordering::Relaxed,
         );
-        u8::try_from(least + 1).expect("a count fits u8")
+        (least + 1).to_le_bytes()[0]
     }
 
     /// Ages the sketch as its shard's evictions reach `evictions`: every
@@ -199,8 +195,7 @@ impl FrequencySketch {
     pub(super) fn age(&self, evictions: u64) {
         if evictions.trailing_zeros() >= SKETCH_AGING_SHIFT {
             let words = (self.in_use() * SKETCH_WORDS_PER_LINE) as u64;
-            let index = usize::try_from((evictions >> SKETCH_AGING_SHIFT) % words)
-                .expect("a sketch word index fits usize");
+            let index = to_index((evictions >> SKETCH_AGING_SHIFT) % words);
             let word = &self.lines[index / SKETCH_WORDS_PER_LINE].0[index % SKETCH_WORDS_PER_LINE];
             word.store(
                 (word.load(Ordering::Relaxed) >> 1) & 0x7777_7777_7777_7777,
