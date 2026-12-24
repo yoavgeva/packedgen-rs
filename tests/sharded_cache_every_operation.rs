@@ -8,16 +8,18 @@
 //! It runs for `PACKEDGEN_EVERY_OPERATION_SECONDS` per seed, one second by
 //! default. Keep a single test in this binary: it counts every live value.
 
-#![allow(missing_docs)]
-
+use std::error::Error;
 use std::future::Future;
+use std::num::TryFromIntError;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use packedgen::{GuardResult, RemovalCause, ShardedCacheBuilder};
+use packedgen::{
+    GuardResult, RemovalCause, RemovalListener, ShardedCache, ShardedCacheBuilder, Weighter,
+};
 
 static LIVE: AtomicU64 = AtomicU64::new(0);
 
@@ -77,8 +79,182 @@ fn block_on<F: Future>(future: F) -> F::Output {
 
 const KEYS: u64 = 3_000;
 
-#[allow(clippy::too_many_lines, reason = "one match arm per operation")]
-fn run(seed: u64, duration: Duration) {
+/// One thread of a run, which performs one random operation at a time and
+/// checks every value it reads.
+struct Worker<'run, W, L> {
+    cache: &'run Cache<W, L>,
+    next_id: &'run AtomicU64,
+    misplaced: &'run AtomicBool,
+    rng: Rng,
+}
+
+type Cache<W, L> = ShardedCache<u64, Tracked, W, packedgen::DefaultHashBuilder, L>;
+
+impl<W, L> Worker<'_, W, L>
+where
+    W: Weighter<u64, Tracked>,
+    L: RemovalListener<u64, Tracked>,
+{
+    fn check(&self, key: u64, value: &Tracked) {
+        if value.key != key {
+            self.misplaced.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn run(&mut self, until: Instant) -> Result<(), TryFromIntError> {
+        while Instant::now() < until {
+            for _ in 0..64 {
+                self.step()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn step(&mut self) -> Result<(), TryFromIntError> {
+        let key = self.rng.below(KEYS);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        match self.rng.below(100) {
+            operation @ 0..=39 => self.write(operation, key, id),
+            operation @ 40..=64 => self.read(operation, key),
+            operation @ 65..=85 => self.load(operation, key, id),
+            operation @ 86..=94 => self.scan(operation, key),
+            operation => self.manage(operation)?,
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, operation: u64, key: u64, id: u64) {
+        let cache = self.cache;
+        match operation {
+            0..=19 => {
+                cache.insert(key, Tracked::new(key, id));
+            }
+            20..=22 => {
+                let ttl = Duration::from_millis(self.rng.below(3));
+                cache.insert_with_ttl(key, Tracked::new(key, id), ttl);
+            }
+            23..=25 => {
+                cache.insert_many((0..4).map(|step| {
+                    let key = (key + step * 7) % KEYS;
+                    (key, Tracked::new(key, id))
+                }));
+            }
+            26..=30 => {
+                if let Err((absent, value)) = cache.replace(key, Tracked::new(key, id)) {
+                    self.check(absent, &value);
+                }
+            }
+            31..=36 => {
+                cache.remove(&key);
+            }
+            _ => {
+                cache.remove_if(&key, |value| value.id % 2 == 0);
+            }
+        }
+    }
+
+    fn read(&self, operation: u64, key: u64) {
+        if operation <= 59 {
+            if let Some(value) = self.cache.get(&key) {
+                self.check(key, &value);
+            }
+            return;
+        }
+        if let Some(value) = self.cache.peek(&key) {
+            self.check(key, &value);
+        }
+        self.cache.contains_key(&key);
+    }
+
+    fn load(&self, operation: u64, key: u64, id: u64) {
+        let cache = self.cache;
+        match operation {
+            65..=72 => {
+                let value = cache.get_or_insert_with(&key, || Tracked::new(key, id));
+                self.check(key, &value);
+            }
+            73..=74 => {
+                let load = || match id % 2 {
+                    0 => Ok(Tracked::new(key, id)),
+                    _ => Err(()),
+                };
+                if let Ok(value) = cache.get_or_try_insert_with(&key, load) {
+                    self.check(key, &value);
+                }
+            }
+            75..=79 => match cache.get_value_or_guard(&key, Some(Duration::from_micros(200))) {
+                GuardResult::Value(value) => self.check(key, &value),
+                GuardResult::Guard(guard) if !id.is_multiple_of(3) => {
+                    guard.insert(Tracked::new(key, id));
+                }
+                GuardResult::Guard(_) | GuardResult::Timeout => {}
+            },
+            80..=83 => {
+                let load = cache.get_or_insert_async(&key, async { Tracked::new(key, id) });
+                self.check(key, &block_on(load));
+            }
+            _ => match block_on(cache.get_value_or_guard_async(&key)) {
+                Ok(value) => self.check(key, &value),
+                Err(guard) => {
+                    guard.insert(Tracked::new(key, id));
+                }
+            },
+        }
+    }
+
+    fn scan(&self, operation: u64, key: u64) {
+        match operation {
+            86..=89 => {
+                let guard = self.cache.pin();
+                if let Some(value) = guard.get(&key) {
+                    self.check(key, value);
+                }
+                for (key, value) in guard.iter().take(8) {
+                    self.check(*key, value);
+                }
+            }
+            90..=92 => {
+                for (key, value) in self.cache.iter().take(16) {
+                    self.check(key, &value);
+                }
+            }
+            93 => self.cache.retain(|key, value| {
+                self.check(*key, value);
+                value.id % 5 != 0
+            }),
+            _ => {
+                for (key, value) in self.cache.drain().take(3) {
+                    self.check(key, &value);
+                }
+            }
+        }
+    }
+
+    fn manage(&mut self, operation: u64) -> Result<(), TryFromIntError> {
+        match operation {
+            95 => {
+                if self.rng.below(20) == 0 {
+                    self.cache.clear();
+                }
+            }
+            96 => {
+                if self.rng.below(10) == 0 {
+                    let capacity = 64 + self.rng.below(1_984);
+                    self.cache.set_capacity(usize::try_from(capacity)?);
+                }
+            }
+            97 => {
+                if self.rng.below(10) == 0 {
+                    self.cache.set_max_weight(200 + self.rng.below(3_000));
+                }
+            }
+            _ => self.cache.maintain(),
+        }
+        Ok(())
+    }
+}
+
+fn run(seed: u64, duration: Duration) -> Result<(), Box<dyn Error>> {
     let misplaced = Arc::new(AtomicBool::new(false));
     let cache = {
         let misplaced = Arc::clone(&misplaced);
@@ -97,138 +273,22 @@ fn run(seed: u64, duration: Duration) {
     let next_id = AtomicU64::new(1);
     let until = Instant::now() + duration;
     thread::scope(|scope| {
-        for worker in 0..8_u64 {
-            let (cache, next_id, misplaced) = (&cache, &next_id, &misplaced);
-            scope.spawn(move || {
-                let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9) ^ ((worker + 1) * 0x1234_5677));
-                let check = |key: u64, value: &Tracked| {
-                    if value.key != key {
-                        misplaced.store(true, Ordering::Relaxed);
-                    }
+        let workers: Vec<_> = (0..8_u64)
+            .map(|worker| {
+                let mut worker = Worker {
+                    cache: &cache,
+                    next_id: &next_id,
+                    misplaced: &misplaced,
+                    rng: Rng(seed.wrapping_mul(0x9e37_79b9) ^ ((worker + 1) * 0x1234_5677)),
                 };
-                while Instant::now() < until {
-                    for _ in 0..64 {
-                        let key = rng.below(KEYS);
-                        let id = next_id.fetch_add(1, Ordering::Relaxed);
-                        match rng.below(100) {
-                            0..=19 => {
-                                cache.insert(key, Tracked::new(key, id));
-                            }
-                            20..=22 => {
-                                let ttl = Duration::from_millis(rng.below(3));
-                                cache.insert_with_ttl(key, Tracked::new(key, id), ttl);
-                            }
-                            23..=25 => {
-                                cache.insert_many((0..4).map(|step| {
-                                    let key = (key + step * 7) % KEYS;
-                                    (key, Tracked::new(key, id))
-                                }));
-                            }
-                            26..=30 => {
-                                let _ = cache.replace(key, Tracked::new(key, id));
-                            }
-                            31..=36 => {
-                                cache.remove(&key);
-                            }
-                            37..=39 => {
-                                cache.remove_if(&key, |value| value.id % 2 == 0);
-                            }
-                            40..=59 => {
-                                if let Some(value) = cache.get(&key) {
-                                    check(key, &value);
-                                }
-                            }
-                            60..=64 => {
-                                if let Some(value) = cache.peek(&key) {
-                                    check(key, &value);
-                                }
-                                let _ = cache.contains_key(&key);
-                            }
-                            65..=72 => {
-                                check(
-                                    key,
-                                    &cache.get_or_insert_with(&key, || Tracked::new(key, id)),
-                                );
-                            }
-                            73..=74 => {
-                                let _ = cache.get_or_try_insert_with(&key, || {
-                                    if id % 2 == 0 {
-                                        Ok(Tracked::new(key, id))
-                                    } else {
-                                        Err(())
-                                    }
-                                });
-                            }
-                            75..=79 => {
-                                match cache
-                                    .get_value_or_guard(&key, Some(Duration::from_micros(200)))
-                                {
-                                    GuardResult::Value(value) => check(key, &value),
-                                    GuardResult::Guard(guard) => {
-                                        if id % 3 != 0 {
-                                            guard.insert(Tracked::new(key, id));
-                                        }
-                                    }
-                                    GuardResult::Timeout => {}
-                                }
-                            }
-                            80..=83 => {
-                                let load = cache
-                                    .get_or_insert_async(&key, async { Tracked::new(key, id) });
-                                check(key, &block_on(load));
-                            }
-                            84..=85 => match block_on(cache.get_value_or_guard_async(&key)) {
-                                Ok(value) => check(key, &value),
-                                Err(guard) => {
-                                    guard.insert(Tracked::new(key, id));
-                                }
-                            },
-                            86..=89 => {
-                                let guard = cache.pin();
-                                if let Some(value) = guard.get(&key) {
-                                    check(key, value);
-                                }
-                                for (key, value) in guard.iter().take(8) {
-                                    check(*key, value);
-                                }
-                            }
-                            90..=92 => {
-                                for (key, value) in cache.iter().take(16) {
-                                    check(key, &value);
-                                }
-                            }
-                            93 => cache.retain(|key, value| {
-                                check(*key, value);
-                                value.id % 5 != 0
-                            }),
-                            94 => {
-                                for (key, value) in cache.drain().take(3) {
-                                    check(key, &value);
-                                }
-                            }
-                            95 => {
-                                if rng.below(20) == 0 {
-                                    cache.clear();
-                                }
-                            }
-                            96 => {
-                                if rng.below(10) == 0 {
-                                    let capacity = 64 + rng.below(1_984);
-                                    cache.set_capacity(usize::try_from(capacity).expect("fits"));
-                                }
-                            }
-                            97 => {
-                                if rng.below(10) == 0 {
-                                    cache.set_max_weight(200 + rng.below(3_000));
-                                }
-                            }
-                            _ => cache.maintain(),
-                        }
-                    }
-                }
-            });
+                scope.spawn(move || worker.run(until))
+            })
+            .collect();
+        for worker in workers {
+            worker.join().map_err(|_| "a worker panicked")??;
         }
-    });
+        Ok::<_, Box<dyn Error>>(())
+    })?;
     assert!(
         !misplaced.load(Ordering::Relaxed),
         "a value under another key (seed {seed})"
@@ -236,7 +296,7 @@ fn run(seed: u64, duration: Duration) {
     assert!(cache.len() <= cache.capacity());
     assert!(cache.weight() <= cache.max_weight());
     cache.maintain();
-    let resident = u64::try_from(cache.len()).expect("fits");
+    let resident = u64::try_from(cache.len())?;
     assert_eq!(
         LIVE.load(Ordering::Relaxed),
         resident,
@@ -249,16 +309,19 @@ fn run(seed: u64, duration: Duration) {
         0,
         "values outlived a clear (seed {seed})"
     );
+    Ok(())
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "eight threads for a second each seed")]
-fn every_operation_from_eight_threads_keeps_values_whole_and_dropped_once() {
+fn every_operation_from_eight_threads_keeps_values_whole_and_dropped_once()
+-> Result<(), Box<dyn Error>> {
     let seconds = std::env::var("PACKEDGEN_EVERY_OPERATION_SECONDS")
         .ok()
         .and_then(|seconds| seconds.parse().ok())
         .unwrap_or(1);
     for seed in 1..=2 {
-        run(seed, Duration::from_secs(seconds));
+        run(seed, Duration::from_secs(seconds))?;
     }
+    Ok(())
 }

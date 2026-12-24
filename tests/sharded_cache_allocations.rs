@@ -4,8 +4,6 @@
 //! Keep a single test in this binary: `stats_alloc` measures process-wide
 //! allocations, so parallel tests would contaminate the measured region.
 
-#![allow(missing_docs)]
-
 use std::alloc::System;
 use std::hint::black_box;
 
