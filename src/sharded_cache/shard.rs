@@ -77,8 +77,9 @@ impl<T> Shard<T> {
 }
 
 /// A shard's limits. Resizes store them under the shard lock, where writers
-/// read them; atomics only so that resizes can store them through a shared
-/// shard.
+/// read them; atomics so that resizes can store them through a shared shard.
+/// A write also reads the weight limit before it locks, to refuse a heavy
+/// value early, so it checks that limit again under the lock.
 pub(super) struct ShardLimits {
     capacity: AtomicUsize,
     pub(super) weight: AtomicU64,

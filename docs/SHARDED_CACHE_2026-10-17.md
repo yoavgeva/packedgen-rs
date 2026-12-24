@@ -244,9 +244,9 @@ entry. Tables are sized once and never rebuilt.
   predicate and removes it under the same shard lock, so no write to the
   key lands between the decision and the removal; the predicate must not
   call anything that locks a shard: no write, loader, iteration, `retain`,
-  resize, or `memory_used`. `replace` writes a key only if it holds a live value
-  and otherwise hands the pair back. It takes its slot before locking, as
-  inserts do, fills it only once it finds the live value, and otherwise
+  resize, or `memory_used`. `replace` writes a key only if it holds a live
+  value and otherwise hands the pair back. It takes its slot before locking,
+  as inserts do, fills it only once it finds the live value, and otherwise
   gives it back unwritten; a value too heavy to cache removes the old one,
   as an insert's does. Expired entries count as absent for both.
 - **Draining.** `drain` empties each shard under its lock when it
@@ -280,10 +280,10 @@ entry. Tables are sized once and never rebuilt.
     unless a later resize has reached it first, and evicts down to them
     before the call returns, so the listener hears `Size` for each. The
     listener may resize the cache in turn, as no cache-wide lock is held
-    while it runs. A shard whose entry share changes
-    starts its ghost and main filters afresh at the new size, keeping its
-    probation target within the new bounds, and places its sketch's
-    counters in the lines sized for its new share, forgetting the counts.
+    while it runs. A shard whose entry share changes starts its ghost and
+    main filters afresh at the new size, keeping its probation target within
+    the new bounds, and places its sketch's counters in the lines sized for
+    its new share, forgetting the counts.
     Before, the sketch kept its built size: a cache grown sixteenfold gave
     each counter sixteen times the keys.
   - Shard limits became atomics read with relaxed loads under the shard

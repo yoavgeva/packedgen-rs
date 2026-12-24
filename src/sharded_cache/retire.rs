@@ -15,9 +15,9 @@ use super::probes::LOOPED_RETIREMENTS;
 use super::weighter::Weighter;
 
 /// Entries one operation unpublished under a shard lock, with why each left.
-/// They are queued for reclamation under that lock, and the removal listener
-/// hears about them after it is released, while the operation's pin keeps
-/// them readable.
+/// Once it releases the lock, they are queued for reclamation, and then the
+/// removal listener hears about them, while the operation's pin keeps them
+/// readable.
 pub(super) struct Removed<T> {
     first: [Option<(Handle<T>, RemovalCause)>; 4],
     pub(super) len: usize,
