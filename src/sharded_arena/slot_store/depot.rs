@@ -26,8 +26,6 @@ pub(super) struct Depot {
     /// The layout of one slot.
     pub(super) slot: Layout,
     pub(super) directory: Directory,
-    /// The layout of an overflow chunk.
-    pub(super) chunk_layout: Layout,
     pub(super) state: Mutex<DepotState>,
 }
 
@@ -81,6 +79,16 @@ impl Depot {
         unsafe { self.region.add(index * self.slot.size()) }
     }
 
+    /// The layout of an overflow chunk. A chunk of slots too large for one
+    /// could not be allocated either.
+    fn chunk_layout(&self) -> Layout {
+        let size = OVERFLOW_CHUNK_SLOTS * self.slot.size();
+        let Ok(layout) = Layout::from_size_align(size, self.slot.align()) else {
+            handle_alloc_error(self.slot)
+        };
+        layout
+    }
+
     /// A vacant slot of the lowest-addressed overflow chunk with one, or of
     /// a new chunk, with its handle.
     #[allow(unsafe_code, reason = "allocates and indexes overflow chunks")]
@@ -110,7 +118,7 @@ impl Depot {
     /// Allocates an overflow chunk, all its slots vacant.
     #[allow(unsafe_code, reason = "allocates an overflow chunk")]
     fn add_chunk<'state>(&self, state: &'state mut DepotState) -> &'state mut OverflowChunk {
-        let layout = self.chunk_layout;
+        let layout = self.chunk_layout();
         // SAFETY: a slot has a nonzero size: it holds an `AtomicU64`.
         let start =
             NonNull::new(unsafe { alloc(layout) }).unwrap_or_else(|| handle_alloc_error(layout));
@@ -161,7 +169,7 @@ impl Depot {
             // SAFETY: allocated with this layout, and none of its slots is
             // out: each holds no value and is named nowhere else, so no
             // reader holds one of their handles.
-            unsafe { dealloc(start.as_ptr(), self.chunk_layout) };
+            unsafe { dealloc(start.as_ptr(), self.chunk_layout()) };
         } else {
             chunk.vacant.push(slot);
             state.open.insert(address);
@@ -177,9 +185,10 @@ impl Drop for Depot {
     fn drop(&mut self) {
         // SAFETY: the region was allocated with this layout.
         unsafe { dealloc(self.allocation.as_ptr(), self.allocation_layout) };
+        let layout = self.chunk_layout();
         for chunk in std::mem::take(&mut self.state.get_mut().overflow).into_values() {
             // SAFETY: allocated with this layout.
-            unsafe { dealloc(chunk.start.as_ptr(), self.chunk_layout) };
+            unsafe { dealloc(chunk.start.as_ptr(), layout) };
         }
     }
 }

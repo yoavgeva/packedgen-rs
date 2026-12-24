@@ -103,7 +103,6 @@ impl<T> SlotStore<T> {
             directory: Directory {
                 blocks: OnceLock::new(),
             },
-            chunk_layout: Layout::new::<[Slot<T>; OVERFLOW_CHUNK_SLOTS]>(),
             state: Mutex::new(DepotState {
                 vacant: Vec::new(),
                 fresh: 0,
