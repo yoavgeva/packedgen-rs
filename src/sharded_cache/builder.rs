@@ -68,17 +68,17 @@ pub(super) const DEFAULT_PROBATION_BPS: u16 = 25;
 /// ```
 #[derive(Clone, Debug)]
 pub struct ShardedCacheBuilder<W = UnitWeighter, S = DefaultHashBuilder, L = NoListener> {
-    pub(super) max_entries: usize,
-    pub(super) max_capacity: Option<usize>,
-    pub(super) max_weight: Option<u64>,
-    pub(super) probation_bps: u16,
-    pub(super) shards: Option<usize>,
-    pub(super) time_to_live: Option<Duration>,
-    pub(super) time_to_idle: Option<Duration>,
+    max_entries: usize,
+    max_capacity: Option<usize>,
+    max_weight: Option<u64>,
+    probation_bps: u16,
+    shards: Option<usize>,
+    time_to_live: Option<Duration>,
+    time_to_idle: Option<Duration>,
     record_stats: bool,
-    pub(super) weighter: W,
-    pub(super) hash_builder: S,
-    pub(super) listener: L,
+    weighter: W,
+    hash_builder: S,
+    listener: L,
 }
 
 impl ShardedCacheBuilder {

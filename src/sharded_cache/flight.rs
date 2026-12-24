@@ -34,7 +34,7 @@ pub(super) struct Flight<K, V> {
 /// Waiters check the state and leave their wakers under one lock, so none
 /// can miss the landing.
 pub(super) struct FlightProgress<V> {
-    pub(super) state: FlightState<V>,
+    state: FlightState<V>,
     /// By the index each waiter holds; a waiter dropped before the landing
     /// clears its own.
     pub(super) wakers: Vec<Option<Waker>>,
@@ -44,7 +44,7 @@ pub(super) struct FlightProgress<V> {
     vacant: Vec<usize>,
 }
 
-pub(super) enum FlightState<V> {
+enum FlightState<V> {
     Loading,
     Loaded(V),
     /// The loader failed or panicked, or its future was dropped; waiters

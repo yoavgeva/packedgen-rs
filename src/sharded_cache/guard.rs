@@ -37,8 +37,8 @@ where
 /// A pinned read session over a [`ShardedCache`]; see [`ShardedCache::pin`].
 pub struct ShardedCacheGuard<'cache, K, V, W = UnitWeighter, S = DefaultHashBuilder, L = NoListener>
 {
-    pub(super) cache: &'cache ShardedCache<K, V, W, S, L>,
-    pub(super) pin: EpochPin<'cache>,
+    cache: &'cache ShardedCache<K, V, W, S, L>,
+    pin: EpochPin<'cache>,
 }
 
 impl<K, V, W, S, L> ShardedCacheGuard<'_, K, V, W, S, L>

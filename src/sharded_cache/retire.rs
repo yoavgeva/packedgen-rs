@@ -17,7 +17,7 @@ use super::weighter::Weighter;
 /// hears about them after it is released, while the operation's pin keeps
 /// them readable.
 pub(super) struct Removed<T> {
-    pub(super) first: [Option<(Handle<T>, RemovalCause)>; 4],
+    first: [Option<(Handle<T>, RemovalCause)>; 4],
     pub(super) len: usize,
     more: Vec<(Handle<T>, RemovalCause)>,
 }
@@ -49,7 +49,7 @@ impl<T> Removed<T> {
         }
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (Handle<T>, RemovalCause)> + '_ {
+    fn iter(&self) -> impl Iterator<Item = (Handle<T>, RemovalCause)> + '_ {
         self.first[..self.len]
             .iter()
             .flatten()

@@ -80,7 +80,7 @@ impl<T> Shard<T> {
 /// read them; atomics only so that resizes can store them through a shared
 /// shard.
 pub(super) struct ShardLimits {
-    pub(super) capacity: AtomicUsize,
+    capacity: AtomicUsize,
     pub(super) weight: AtomicU64,
     /// The largest probation target the shard adapts to.
     probation_max: AtomicUsize,
@@ -88,11 +88,11 @@ pub(super) struct ShardLimits {
     /// under the shard lock, to supersede its key's load if one is listed,
     /// so it sits on this line, which inserts read anyway and which
     /// changes only as a resize or a load starts or ends.
-    pub(super) loads: AtomicUsize,
+    loads: AtomicUsize,
 }
 
 impl ShardLimits {
-    pub(super) fn new(capacity: usize, weight: u64) -> Self {
+    fn new(capacity: usize, weight: u64) -> Self {
         let limits = Self {
             capacity: AtomicUsize::new(0),
             weight: AtomicU64::new(weight),
@@ -162,7 +162,7 @@ pub(super) struct ShardLock {
 
 impl ShardLock {
     #[inline]
-    pub(super) fn lock<'shard>(
+    fn lock<'shard>(
         &'shard self,
         limits: &'shard ShardLimits,
         sketch: &'shard FrequencySketch,

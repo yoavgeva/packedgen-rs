@@ -72,8 +72,8 @@ impl ShardedCacheMemory {
 #[derive(Default)]
 #[repr(align(128))]
 pub(super) struct StatStripe {
-    pub(super) hits: AtomicU64,
-    pub(super) misses: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 /// Counts a read on the calling thread's stripe. Out of line, so caches that

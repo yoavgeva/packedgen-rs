@@ -13,7 +13,7 @@ use super::convert::narrow;
 pub(super) struct MainQueue {
     pub(super) records: Box<[u32]>,
     head: u32,
-    pub(super) len: u32,
+    len: u32,
     /// Records compaction has passed, which precede the gap.
     pub(super) cursor: u32,
     /// Slots between the first `cursor` records and the rest.
@@ -58,7 +58,7 @@ impl MainQueue {
 
     /// The ring slot `offset` slots past the head.
     #[inline]
-    pub(super) fn index(&self, offset: usize) -> usize {
+    fn index(&self, offset: usize) -> usize {
         let index = self.head as usize + offset;
         if index >= self.records.len() {
             index - self.records.len()
@@ -137,7 +137,7 @@ impl MainQueue {
     /// skips it, and at the back its slots are free and the next walk starts
     /// over. Returns whether the walk passed the back.
     #[inline]
-    pub(super) fn settle(&mut self) -> bool {
+    fn settle(&mut self) -> bool {
         if self.cursor == 0 {
             self.head = narrow(self.index(self.gap as usize));
             self.gap = 0;

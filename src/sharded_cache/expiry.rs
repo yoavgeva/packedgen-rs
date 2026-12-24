@@ -36,7 +36,7 @@ where
     /// reads of entries without a deadline never call it.
     #[cold]
     #[inline(never)]
-    pub(super) fn now(&self) -> u64 {
+    fn now(&self) -> u64 {
         tick_at(self.elapsed_nanos())
     }
 

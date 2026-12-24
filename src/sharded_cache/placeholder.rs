@@ -35,9 +35,9 @@ pub enum GuardResult<'cache, K, V, W = UnitWeighter, S = DefaultHashBuilder, L =
 /// it again.
 pub struct PlaceholderGuard<'cache, K, V, W = UnitWeighter, S = DefaultHashBuilder, L = NoListener>
 {
-    pub(super) cache: &'cache ShardedCache<K, V, W, S, L>,
-    pub(super) landing: FlightLanding<'cache, K, V>,
-    pub(super) key: K,
+    cache: &'cache ShardedCache<K, V, W, S, L>,
+    landing: FlightLanding<'cache, K, V>,
+    key: K,
 }
 
 impl<K, V, W, S, L> PlaceholderGuard<'_, K, V, W, S, L>

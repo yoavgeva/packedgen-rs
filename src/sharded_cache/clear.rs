@@ -61,7 +61,7 @@ where
         unsafe_code,
         reason = "reads entries unpublished under the shard lock while `pin` is held"
     )]
-    pub(super) fn empty_shard(
+    fn empty_shard(
         &self,
         index: usize,
         pin: &EpochPin<'_>,

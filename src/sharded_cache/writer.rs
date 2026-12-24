@@ -108,7 +108,7 @@ impl DerefMut for LockedShard<'_> {
 /// Adds one to a count. Counts change only under the shard lock, so a load
 /// and a store suffice.
 #[inline]
-pub(super) fn increment(count: &AtomicU64) {
+fn increment(count: &AtomicU64) {
     count.store(count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
 }
 

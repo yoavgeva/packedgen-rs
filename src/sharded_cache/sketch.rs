@@ -139,7 +139,7 @@ impl FrequencySketch {
     }
 
     #[inline]
-    pub(super) fn load(&self, counter: SketchCounter) -> u64 {
+    fn load(&self, counter: SketchCounter) -> u64 {
         #[cfg(test)]
         SKETCH_LOADS.with(|count| count.set(count.get() + 1));
         self.word(counter).load(Ordering::Relaxed)

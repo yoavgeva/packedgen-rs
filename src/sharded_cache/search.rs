@@ -18,7 +18,7 @@ use super::shard::ShardView;
 pub(super) struct Overflowed;
 
 /// A found key's slot index and handle.
-pub(super) type Found<T> = (usize, Handle<T>);
+type Found<T> = (usize, Handle<T>);
 
 impl<T> ShardView<'_, T> {
     #[inline]
@@ -120,7 +120,7 @@ impl<T> ShardView<'_, T> {
         reason = "out of line, its call passed the view and the found entry through memory"
     )]
     #[inline(always)]
-    pub(super) fn search<const DECODE_OVERFLOW: bool>(
+    fn search<const DECODE_OVERFLOW: bool>(
         &self,
         hash: u64,
         mut matches: impl FnMut(Handle<T>) -> bool,

@@ -110,7 +110,7 @@ impl Filters {
 
     /// The bits that place `hash` in every filter.
     #[inline]
-    pub(super) fn mixed(hash: u64) -> u64 {
+    fn mixed(hash: u64) -> u64 {
         (hash & 0xffff_ffff).wrapping_mul(0x9e37_79b9_7f4a_7c15)
     }
 
@@ -121,7 +121,7 @@ impl Filters {
 
     /// `n` scaled by the fraction `mixed`'s high half picks.
     #[inline]
-    pub(super) fn pick(mixed: u64, n: usize) -> usize {
+    fn pick(mixed: u64, n: usize) -> usize {
         to_index(((mixed >> 32) * n as u64) >> 32)
     }
 
