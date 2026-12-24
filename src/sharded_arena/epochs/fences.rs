@@ -13,7 +13,7 @@ const ASYMMETRIC: bool = cfg!(all(
 
 /// Whether this build can announce pins: on Linux, where `membarrier`
 /// decides at run time, and in tests and Miri elsewhere. Other builds
-/// compile the shared counters alone, as before announcements.
+/// compile the shared counters alone.
 pub(in crate::sharded_arena) const ANNOUNCEABLE: bool = ASYMMETRIC || cfg!(any(test, miri));
 
 /// Whether this process announces pins: where `membarrier` registers, and

@@ -36,11 +36,11 @@ struct PendingCount(AtomicUsize);
 /// announcement parked when its last pin drops, so its next pin only marks it
 /// active again: a store, a [`light_fence`], and loads of `evicted` and the
 /// generation. An advance that a parked announcement blocks evicts it:
-/// it sets `evicted`, issues a [`fences::heavy_fence`], and finds it still
-/// parked, so any pin that marks it active afterwards sees `evicted`
-/// and announces afresh. A fresh announcement, made when the epoch has moved
-/// or after an eviction, stores and issues a sequentially consistent fence,
-/// as the shared counters' read-modify-writes order.
+/// it sets `evicted`, issues a [`fences::heavy_fence`], and finds the
+/// announcement still parked, so any pin that marks it active afterwards sees
+/// `evicted` and announces afresh. A fresh announcement, made when the epoch
+/// has moved or after an eviction, stores and issues a sequentially
+/// consistent fence, as the shared counters' read-modify-writes order.
 #[repr(C, align(128))]
 struct Announcement {
     /// Written only by the slot's thread: `pins << 3 | ANNOUNCED | epoch`.
