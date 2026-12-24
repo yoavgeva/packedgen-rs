@@ -33,7 +33,7 @@ impl<T> SlotDecoder<'_, T> {
     #[inline]
     pub(crate) fn slot(self, handle: u32) -> NonNull<Slot<T>> {
         if handle & OVERFLOW_HANDLE == 0 {
-            let offset = usize::try_from(handle).expect("a handle fits usize") << 3;
+            let offset = (handle as usize) << 3;
             // SAFETY: a region handle is its slot's offset in words from
             // `handle_base`, so the address lies within the region.
             unsafe { NonNull::new_unchecked(self.handle_base.as_ptr().wrapping_add(offset)) }.cast()
@@ -42,12 +42,13 @@ impl<T> SlotDecoder<'_, T> {
         }
     }
 
-    /// Decodes an overflow handle. Inlined into readers' lookups, and
-    /// reading the directory through `handle_base`, so the lookup keeps no
-    /// more state live: an out-of-line call there, or a store pointer kept
-    /// for this path, though neither ran while the region had room, made
-    /// resident hits at 1,000,000 entries 23% slower on Apple Silicon. Its
-    /// failure paths only panic, and never return to the lookup.
+    /// Decodes an overflow handle. Writers' lookups inline it. It reads the
+    /// directory through `handle_base`, so they keep no more state live, and
+    /// its failure path never returns to them. Readers' lookups never decode
+    /// an overflow handle: they stop at one and search again out of line, as
+    /// an overflow path within the lookup, though it never ran while the
+    /// region had room, made resident hits at 1,000,000 entries 23% slower
+    /// on Apple Silicon.
     #[allow(
         unsafe_code,
         reason = "reads the directory's address from the region's header"
@@ -62,11 +63,29 @@ impl<T> SlotDecoder<'_, T> {
         // SAFETY: the store wrote the directory's address there before
         // handing out any slot, and its depot outlives `'store`.
         let directory = unsafe { &*self.handle_base.cast::<*const Directory>().read() };
-        let index = usize::try_from(handle & !OVERFLOW_HANDLE).expect("a handle fits usize");
-        let chunk = directory.get(index / OVERFLOW_CHUNK_SLOTS);
-        let slot = chunk.wrapping_add(index % OVERFLOW_CHUNK_SLOTS * size_of::<Slot<T>>());
-        NonNull::new(slot)
-            .expect("an overflow handle names a live chunk")
-            .cast()
+        let index = (handle & !OVERFLOW_HANDLE) as usize;
+        let Some(chunk) = directory.get(index / OVERFLOW_CHUNK_SLOTS) else {
+            broken_handle()
+        };
+        let offset = index % OVERFLOW_CHUNK_SLOTS * size_of::<Slot<T>>();
+        chunk.map_addr(|start| start.saturating_add(offset)).cast()
     }
+}
+
+/// The handle of slot `index` in overflow chunk `chunk`.
+pub(super) fn overflow_handle(chunk: usize, index: usize) -> u32 {
+    // The depot keeps chunk ids low enough for 31 bits.
+    let Ok(number) = u32::try_from(chunk * OVERFLOW_CHUNK_SLOTS + index) else {
+        broken_handle()
+    };
+    number | OVERFLOW_HANDLE
+}
+
+/// Ends the process at a handle that names no slot of its store. Following it
+/// would be undefined behaviour, and a caller could catch a panic and go on
+/// using the cache.
+#[cold]
+#[inline(never)]
+pub(super) fn broken_handle() -> ! {
+    std::process::abort()
 }

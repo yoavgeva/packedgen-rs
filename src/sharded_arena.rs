@@ -1,24 +1,24 @@
 //! Epoch-reclaimed slab storage for `ShardedCache` entries.
 //!
-//! Readers and writers pin an epoch with the direct arena's reader protocol
-//! and its shared state machine in `direct_epoch_protocol`. On Linux a
-//! thread announces its pins on a line of its own instead, and keeps the
-//! announcement parked between them, so a pin is a few plain stores (see
-//! [`Announcement`]). Entries live in one slab region per cache rather than
-//! in individual allocations, with overflow chunks for bursts past the
+//! Readers and writers pin an epoch in shared reader counters, with the
+//! state machine in `direct_epoch_protocol`. On Linux a thread announces its
+//! pins on a line of its own instead, and keeps the announcement parked
+//! between them, so a pin is a few plain stores (see
+//! `epochs::Announcement`). Entries live in one slab region per cache rather
+//! than in individual allocations, with overflow chunks for bursts past the
 //! region (see `SlotStore`):
 //!
 //! - Writers take vacant slots from their thread's stack for the cache, and
 //!   write entries into them before taking the shard lock to publish.
-//! - A writer that unpublishes a slot queues it in its shard with the epoch
-//!   generation read after the unpublication, while its pin from before the
-//!   unpublication is still held.
+//! - A writer that unpublishes a slot queues it in its thread's queue, once
+//!   it has released the shard lock, with the epoch generation read then. It
+//!   still holds its pin from before the unpublication.
 //! - The writer's thread reclaims a queued slot once the generation has
 //!   advanced three times past its tag: the advance that reuses the tag's
-//!   epoch slot found that slot and the one after it quiescent, which is the
-//!   direct arena's two-rotation aging. Each write reclaims as many slots as
-//!   it retires, twice as many while a backlog is due, and other writers
-//!   drain the queue of a thread that stopped retiring.
+//!   epoch slot found that slot and the one after it quiescent. Each write
+//!   reclaims as many slots as it retires, twice as many while a backlog is
+//!   due, and other writers drain the queue of a thread that stopped
+//!   retiring.
 //! - Values are dropped outside the shard lock by the reclaiming thread, and
 //!   their slots join that thread's stack, so it refills slots it just
 //!   touched. Each write prefetches the slot its thread reclaims next.

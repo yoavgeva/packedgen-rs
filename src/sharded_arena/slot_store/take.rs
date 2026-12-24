@@ -60,14 +60,16 @@ impl<T> SlotStore<T> {
         let slot = {
             // SAFETY: as in `take`; the depot's lock runs no user code.
             let stack = unsafe { stack.as_mut() };
-            if stack.store != self.id {
-                if stack
+            let ours = stack.store == self.id;
+            if !ours
+                && stack
                     .depot
                     .as_ref()
                     .is_some_and(|depot| depot.strong_count() != 0)
-                {
-                    return None;
-                }
+            {
+                return None;
+            }
+            if !ours {
                 // A dropped store's slots are gone with its region.
                 stack.store = self.id;
                 stack.len = 0;

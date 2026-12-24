@@ -13,9 +13,8 @@ use crate::direct_epoch_protocol::reclaim_at;
 use crate::thread_index::thread_index;
 use ring::RetiredRing;
 
-/// Retired queues per cache: threads map to queues by their arena thread
-/// index, as to reader shards, so each thread's queue stays in its own cache
-/// lines.
+/// Retired queues per cache: threads map to queues by their thread index, as
+/// to reader shards, so each thread's queue stays in its own cache lines.
 pub(super) const RETIRED_QUEUES: usize = READER_SHARDS;
 
 /// The retired queue this thread uses in every cache.
@@ -192,21 +191,23 @@ impl<T> RetiredSlots<T> {
     /// values outside the queue locks.
     pub(crate) fn reclaim_all(&self, generation: usize, store: &SlotStore<T>) {
         for queue in &self.queues {
-            loop {
-                let mut reclaimed = Reclaimed::new();
-                Self::take_aged(
-                    &mut queue.0.lock(),
-                    generation,
-                    &mut reclaimed,
-                    RECLAIM_BATCH,
-                );
-                let full = reclaimed.is_full();
-                reclaimed.finish(store);
-                if !full {
-                    break;
-                }
-            }
+            while Self::reclaim_batch(queue, generation, store) {}
         }
+    }
+
+    /// Reclaims up to a batch from one queue; returns whether the batch was
+    /// full, so the queue may hold more.
+    fn reclaim_batch(queue: &RetiredQueue<T>, generation: usize, store: &SlotStore<T>) -> bool {
+        let mut reclaimed = Reclaimed::new();
+        Self::take_aged(
+            &mut queue.0.lock(),
+            generation,
+            &mut reclaimed,
+            RECLAIM_BATCH,
+        );
+        let full = reclaimed.is_full();
+        reclaimed.finish(store);
+        full
     }
 
     /// Moves up to `limit` aged slots from one queue while `reclaimed` has

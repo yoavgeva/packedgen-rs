@@ -1,6 +1,6 @@
 //! Overflow chunks' addresses by id, read without the depot's lock.
 
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -44,19 +44,16 @@ impl Directory {
         block.0[id % DIRECTORY_BLOCK].store(chunk, Ordering::Release);
     }
 
-    /// Chunk `id`'s address, for a handle published after it was recorded.
+    /// Chunk `id`'s address, for a handle published after it was recorded;
+    /// `None` if no live chunk has the id, which no such handle names.
     #[inline]
-    pub(super) fn get(&self, id: usize) -> *mut u8 {
-        let block = self
-            .blocks
-            .get()
-            .expect("an overflow handle follows its chunk")[id / DIRECTORY_BLOCK]
-            .load(Ordering::Acquire);
+    pub(super) fn get(&self, id: usize) -> Option<NonNull<u8>> {
+        let block = self.blocks.get()?[id / DIRECTORY_BLOCK].load(Ordering::Acquire);
         // SAFETY: as in `set`; the block was published before the chunk's
         // handles.
         #[allow(unsafe_code, reason = "reads a block the directory owns")]
         let block = unsafe { &*block };
-        block.0[id % DIRECTORY_BLOCK].load(Ordering::Acquire)
+        NonNull::new(block.0[id % DIRECTORY_BLOCK].load(Ordering::Acquire))
     }
 }
 

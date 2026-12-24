@@ -59,33 +59,7 @@ impl Epochs {
         };
         let mut evicting = 0_u64;
         let Some(advance) = plan_epoch_advance(generation, |epoch| {
-            let counters = &self.readers[epoch * READER_SHARDS..(epoch + 1) * READER_SHARDS];
-            let mut remaining = shards;
-            while remaining != 0 {
-                let shard = remaining.trailing_zeros() as usize;
-                remaining &= remaining - 1;
-                // A zero-delta RMW observes the immediately preceding counter
-                // modification, which a load racing a registration may not.
-                if counters[shard].0.fetch_add(0, Ordering::SeqCst) != 0 {
-                    return false;
-                }
-            }
-            let mut remaining = announcers;
-            while remaining != 0 {
-                let slot = remaining.trailing_zeros() as usize;
-                remaining &= remaining - 1;
-                let announcement = &self.announcements[slot];
-                match classify_announcement(
-                    announcement.word.load(Ordering::Acquire),
-                    || announcement.evicted.load(Ordering::Relaxed),
-                    epoch,
-                ) {
-                    Announced::Clear => {}
-                    Announced::Blocks => return false,
-                    Announced::Evict => evicting |= 1 << slot,
-                }
-            }
-            true
+            self.uncounted(epoch, shards) && self.unannounced(epoch, announcers, &mut evicting)
         }) else {
             // Readers still hold an old epoch: wait for half as many more
             // retirements before scanning again.
@@ -105,6 +79,46 @@ impl Epochs {
                 Ordering::SeqCst,
             )
             .is_ok()
+    }
+
+    /// Whether the reader counters in `shards` count no pin in `epoch`.
+    #[inline]
+    fn uncounted(&self, epoch: usize, shards: u64) -> bool {
+        let counters = &self.readers[epoch * READER_SHARDS..(epoch + 1) * READER_SHARDS];
+        let mut remaining = shards;
+        while remaining != 0 {
+            let shard = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            // A zero-delta RMW observes the immediately preceding counter
+            // modification, which a load racing a registration may not.
+            if counters[shard].0.fetch_add(0, Ordering::SeqCst) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether no announcement in `announcers` holds a pin in `epoch`,
+    /// adding the ones parked there, which the advance must evict, to
+    /// `evicting`.
+    #[inline]
+    fn unannounced(&self, epoch: usize, announcers: u64, evicting: &mut u64) -> bool {
+        let mut remaining = announcers;
+        while remaining != 0 {
+            let slot = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            let announcement = &self.announcements[slot];
+            match classify_announcement(
+                announcement.word.load(Ordering::Acquire),
+                || announcement.evicted.load(Ordering::Relaxed),
+                epoch,
+            ) {
+                Announced::Clear => {}
+                Announced::Blocks => return false,
+                Announced::Evict => *evicting |= 1 << slot,
+            }
+        }
+        true
     }
 
     /// Evicts the parked announcements in `slots`, which block the advance

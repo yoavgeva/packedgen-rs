@@ -7,7 +7,7 @@ use super::fences::{ANNOUNCEABLE, announcements_supported};
 use crate::thread_index::{claimed_thread_shards, thread_index};
 
 /// Threads that hold one of these slots announce their pins on the slot's
-/// line in each cache, with plain stores (see [`Announcement`]). Others
+/// line in each cache, with plain stores (see `super::Announcement`). Others
 /// count their pins in the shared reader counters.
 pub(in crate::sharded_arena) const ANNOUNCERS: usize = 64;
 /// `ANNOUNCER`'s low byte: the thread's slot, or one of these.
@@ -21,8 +21,8 @@ pub(super) const ANNOUNCER_PIN: usize = 1 << 8;
 
 /// Bit `slot` is set while a thread holds announcer slot `slot`.
 pub(in crate::sharded_arena) static ANNOUNCERS_HELD: AtomicU64 = AtomicU64::new(0);
-/// Bit `index & 63` is set before a thread first pins through the shared
-/// counters, as the cache arena's thread mask is.
+/// Bit `index & 63` is set before the thread with that index first pins
+/// through the shared counters.
 static SHARED_PINNERS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
@@ -58,7 +58,7 @@ fn claim_shared_pinner() {
 /// The shared pinners, read with a zero-delta read-modify-write, which
 /// observes every claim before it in the mask's modification order (see
 /// `tests/cache_concurrency_model.rs`). Builds that cannot announce pin
-/// every thread through the shared counters, by its arena thread index.
+/// every thread through the shared counters, by its thread index.
 pub(super) fn shared_pinners() -> u64 {
     if ANNOUNCEABLE {
         SHARED_PINNERS.fetch_or(0, Ordering::SeqCst)

@@ -39,7 +39,7 @@ impl<T> SlotStore<T> {
             return;
         }
         if !self.push_first_spilling(slot) {
-            self.give_listed(&[slot]);
+            self.give_listed(slot.cast());
         }
     }
 
@@ -83,34 +83,20 @@ impl<T> SlotStore<T> {
         }
     }
 
-    /// `give` for a store whose stack this thread lists in
-    /// `THREAD_STORES`.
-    fn give_listed(&self, slots: &[NonNull<Slot<T>>]) {
+    /// `give_cold` for a region slot of a store whose stack this thread
+    /// lists in `THREAD_STORES`: to that stack, or straight to the depot
+    /// when thread-local storage is gone.
+    fn give_listed(&self, slot: NonNull<u8>) {
         let depot = &*self.depot;
-        let mut overflow = false;
         let stacked = self.with_stack(|stack| {
-            for slot in slots {
-                if depot.in_region(slot.cast()) {
-                    stack.push(slot.cast());
-                } else {
-                    overflow = true;
-                }
-            }
+            stack.push(slot);
             if stack.len() > THREAD_LIMIT {
                 let keep = stack.len() - THREAD_BATCH;
                 depot.state.lock().vacant.extend(stack.drain(keep..));
             }
         });
-        if stacked.is_none() || overflow {
-            let mut state = depot.state.lock();
-            for slot in slots {
-                let slot = slot.cast();
-                if !depot.in_region(slot) {
-                    depot.give_overflow(&mut state, slot);
-                } else if stacked.is_none() {
-                    state.vacant.push(slot);
-                }
-            }
+        if stacked.is_none() {
+            depot.state.lock().vacant.push(slot);
         }
     }
 }

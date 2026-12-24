@@ -19,20 +19,22 @@ use parking_lot::Mutex;
 use super::{Slot, advise_huge_pages};
 use depot::{Depot, DepotState, OVERFLOW_CHUNK_SLOTS};
 use directory::Directory;
+use handles::broken_handle;
 pub(crate) use handles::{OVERFLOW_HANDLE, SlotDecoder};
 #[cfg(test)]
 pub(crate) use thread_stacks::{STACK_BORROWS, STACK_SEARCHES};
 
 /// A cache's vacant slots.
 ///
-/// Slots live in one region the store reserves up front, sized for the
-/// cache's entries and the retired entries reclamation usually trails by.
-/// Its pages are touched only as slots are first handed out. Each thread
-/// keeps its own stack of vacant region slots for each cache it writes,
-/// filled by the slots it reclaims, so a slot whose value a thread just
-/// dropped is refilled from that thread's cache lines. Threads draw region
-/// slots from the shared depot, in batches. A thread's stack overflows into
-/// the depot, and returns to it when the thread exits while the cache lives.
+/// Slots live in one region the store allocates up front, uninitialized,
+/// sized for the cache's entries and the retired entries reclamation usually
+/// trails by. Its pages are touched only as slots are first filled. Each
+/// thread keeps its own stack of vacant region slots for each cache it
+/// writes, filled by the slots it reclaims, so a slot whose value a thread
+/// just dropped is refilled from that thread's cache lines. Threads draw
+/// region slots from the shared depot, in batches. A thread's stack overflows
+/// into the depot, and returns to it when the thread exits while the cache
+/// lives.
 ///
 /// Once the region is used up, as while a pinned reader holds back
 /// reclamation, slots come one at a time from small overflow chunks, the
@@ -77,8 +79,11 @@ impl<T> SlotStore<T> {
         // The header's last word, just below the first slot, holds the
         // directory's address.
         let header = slot.align().max(size_of::<usize>());
-        let layout = Layout::from_size_align(header + region_slots * slot.size(), slot.align())
-            .expect("the region's size fits isize");
+        // Always a layout: at most 16 GiB of slots, and one alignment more.
+        let size = header + region_slots * slot.size();
+        let Ok(layout) = Layout::from_size_align(size, slot.align()) else {
+            handle_alloc_error(slot)
+        };
         // SAFETY: the layout has a nonzero size.
         let allocation =
             NonNull::new(unsafe { alloc(layout) }).unwrap_or_else(|| handle_alloc_error(layout));
@@ -98,6 +103,7 @@ impl<T> SlotStore<T> {
             directory: Directory {
                 blocks: OnceLock::new(),
             },
+            chunk_layout: Layout::new::<[Slot<T>; OVERFLOW_CHUNK_SLOTS]>(),
             state: Mutex::new(DepotState {
                 vacant: Vec::new(),
                 fresh: 0,
@@ -131,8 +137,9 @@ impl<T> SlotStore<T> {
     }
 
     /// Decodes handles with the region's base already loaded. Readers take
-    /// one before pinning: loads after a pin's or a handle's acquire wait for
-    /// it, and a base loaded there lengthened every hit's chain of loads.
+    /// one after pinning, with their shard's view and before they load any
+    /// handle, so decoding a region handle loads nothing: a base loaded
+    /// behind the handle's acquire lengthened every hit's chain of loads.
     #[inline]
     pub(crate) fn decoder(&self) -> SlotDecoder<'_, T> {
         SlotDecoder {
@@ -144,8 +151,12 @@ impl<T> SlotStore<T> {
     /// A region slot's handle.
     #[inline]
     fn region_handle(&self, slot: NonNull<u8>) -> u32 {
-        u32::try_from((slot.addr().get() - self.handle_base.addr().get()) >> 3)
-            .expect("region handles fit 31 bits")
+        // `MAX_REGION_BYTES` keeps region handles within 31 bits.
+        let words = (slot.addr().get() - self.handle_base.addr().get()) >> 3;
+        let Ok(handle) = u32::try_from(words) else {
+            broken_handle()
+        };
+        handle
     }
 
     /// Bytes of the slots handed out so far: region slots up to the furthest

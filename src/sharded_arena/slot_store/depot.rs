@@ -7,7 +7,7 @@ use std::ptr::{self, NonNull};
 use parking_lot::Mutex;
 
 use super::directory::{Directory, MAX_OVERFLOW_CHUNKS};
-use super::handles::OVERFLOW_HANDLE;
+use super::handles::overflow_handle;
 
 /// Slots per overflow chunk: few, so that the entries a cache keeps for long
 /// keep little memory allocated past the region.
@@ -26,6 +26,8 @@ pub(super) struct Depot {
     /// The layout of one slot.
     pub(super) slot: Layout,
     pub(super) directory: Directory,
+    /// The layout of an overflow chunk.
+    pub(super) chunk_layout: Layout,
     pub(super) state: Mutex<DepotState>,
 }
 
@@ -79,47 +81,16 @@ impl Depot {
         unsafe { self.region.add(index * self.slot.size()) }
     }
 
-    fn chunk_layout(&self, slots: usize) -> Layout {
-        Layout::from_size_align(slots * self.slot.size(), self.slot.align())
-            .expect("an overflow chunk's size fits isize")
-    }
-
     /// A vacant slot of the lowest-addressed overflow chunk with one, or of
     /// a new chunk, with its handle.
     #[allow(unsafe_code, reason = "allocates and indexes overflow chunks")]
     #[cold]
     pub(super) fn take_overflow(&self, state: &mut DepotState) -> (NonNull<u8>, u32) {
-        let address = if let Some(&address) = state.open.first() {
-            address
-        } else {
-            let layout = self.chunk_layout(OVERFLOW_CHUNK_SLOTS);
-            // SAFETY: a slot has a nonzero size: it holds an `AtomicU64`.
-            let start = NonNull::new(unsafe { alloc(layout) })
-                .unwrap_or_else(|| handle_alloc_error(layout));
-            let id = state.free_ids.pop().unwrap_or_else(|| {
-                state.next_id += 1;
-                state.next_id - 1
-            });
-            assert!(
-                id < MAX_OVERFLOW_CHUNKS,
-                "a cache holds fewer than 2^31 overflow slots"
-            );
-            self.directory.set(id, start.as_ptr());
-            let address = start.addr().get();
-            state.overflow.insert(
-                address,
-                OverflowChunk {
-                    start,
-                    id,
-                    fresh: 0,
-                    vacant: Vec::new(),
-                    outstanding: 0,
-                },
-            );
-            state.open.insert(address);
-            address
+        let open = state.open.first();
+        let chunk = match open.and_then(|address| state.overflow.get_mut(address)) {
+            Some(chunk) => chunk,
+            None => self.add_chunk(state),
         };
-        let chunk = state.overflow.get_mut(&address).expect("open chunks exist");
         let slot = chunk.vacant.pop().unwrap_or_else(|| {
             chunk.fresh += 1;
             // SAFETY: an open chunk without vacant slots has fresh ones, so
@@ -127,14 +98,40 @@ impl Depot {
             unsafe { chunk.start.add((chunk.fresh - 1) * self.slot.size()) }
         });
         chunk.outstanding += 1;
+        let address = chunk.start.addr().get();
         let index = (slot.addr().get() - address) / self.slot.size();
-        let handle = u32::try_from(chunk.id * OVERFLOW_CHUNK_SLOTS + index)
-            .expect("overflow handles fit 31 bits")
-            | OVERFLOW_HANDLE;
+        let handle = overflow_handle(chunk.id, index);
         if chunk.vacant.is_empty() && chunk.fresh == OVERFLOW_CHUNK_SLOTS {
             state.open.remove(&address);
         }
         (slot, handle)
+    }
+
+    /// Allocates an overflow chunk, all its slots vacant.
+    #[allow(unsafe_code, reason = "allocates an overflow chunk")]
+    fn add_chunk<'state>(&self, state: &'state mut DepotState) -> &'state mut OverflowChunk {
+        let layout = self.chunk_layout;
+        // SAFETY: a slot has a nonzero size: it holds an `AtomicU64`.
+        let start =
+            NonNull::new(unsafe { alloc(layout) }).unwrap_or_else(|| handle_alloc_error(layout));
+        let id = state.free_ids.pop().unwrap_or_else(|| {
+            state.next_id += 1;
+            state.next_id - 1
+        });
+        assert!(
+            id < MAX_OVERFLOW_CHUNKS,
+            "a cache holds fewer than 2^31 overflow slots"
+        );
+        self.directory.set(id, start.as_ptr());
+        let address = start.addr().get();
+        state.open.insert(address);
+        state.overflow.entry(address).or_insert(OverflowChunk {
+            start,
+            id,
+            fresh: 0,
+            vacant: Vec::new(),
+            outstanding: 0,
+        })
     }
 
     /// Returns an overflow slot to its chunk, freeing the chunk once all of
@@ -145,29 +142,26 @@ impl Depot {
     )]
     #[cold]
     pub(super) fn give_overflow(&self, state: &mut DepotState, slot: NonNull<u8>) {
-        let (&address, chunk) = state
-            .overflow
-            .range_mut(..=slot.addr().get())
-            .next_back()
-            .expect("an overflow slot belongs to a chunk");
+        let mut below = state.overflow.range_mut(..=slot.addr().get());
+        let Some((&address, chunk)) = below.next_back() else {
+            debug_assert!(false, "an overflow slot belongs to a chunk");
+            return;
+        };
         debug_assert!(
             slot.addr().get() - address < OVERFLOW_CHUNK_SLOTS * self.slot.size(),
             "an overflow slot belongs to a chunk"
         );
         chunk.outstanding -= 1;
         if chunk.outstanding == 0 {
-            let chunk = state
-                .overflow
-                .remove(&address)
-                .expect("the chunk was found");
+            let (start, id) = (chunk.start, chunk.id);
+            state.overflow.remove(&address);
             state.open.remove(&address);
-            self.directory.set(chunk.id, ptr::null_mut());
-            state.free_ids.push(chunk.id);
-            let layout = self.chunk_layout(OVERFLOW_CHUNK_SLOTS);
+            self.directory.set(id, ptr::null_mut());
+            state.free_ids.push(id);
             // SAFETY: allocated with this layout, and none of its slots is
             // out: each holds no value and is named nowhere else, so no
             // reader holds one of their handles.
-            unsafe { dealloc(chunk.start.as_ptr(), layout) };
+            unsafe { dealloc(start.as_ptr(), self.chunk_layout) };
         } else {
             chunk.vacant.push(slot);
             state.open.insert(address);
@@ -183,10 +177,9 @@ impl Drop for Depot {
     fn drop(&mut self) {
         // SAFETY: the region was allocated with this layout.
         unsafe { dealloc(self.allocation.as_ptr(), self.allocation_layout) };
-        let layout = self.chunk_layout(OVERFLOW_CHUNK_SLOTS);
         for chunk in std::mem::take(&mut self.state.get_mut().overflow).into_values() {
             // SAFETY: allocated with this layout.
-            unsafe { dealloc(chunk.start.as_ptr(), layout) };
+            unsafe { dealloc(chunk.start.as_ptr(), self.chunk_layout) };
         }
     }
 }
