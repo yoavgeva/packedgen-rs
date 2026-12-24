@@ -44,9 +44,10 @@ fn insert_many_leaves_the_cache_as_inserting_one_at_a_time_does() {
 }
 
 #[test]
-fn insert_many_pins_once_and_prefetches_each_home_bucket_first() {
-    // A pin per insert holds back the loads after it; a batch takes one
-    // and starts loading every key's home bucket before inserting.
+fn insert_many_pins_once_a_chunk_and_prefetches_each_home_bucket_first() {
+    // A pin per insert holds back the loads after it; a chunk of a batch
+    // takes one and starts loading every key's home bucket before
+    // inserting.
     let cache = ShardedCacheBuilder::new(1_000).build::<u64, u64>();
     let homes: Vec<usize> = (0..64_u64)
         .map(|key| {
@@ -58,12 +59,31 @@ fn insert_many_pins_once_and_prefetches_each_home_bucket_first() {
     let pins = crate::sharded_arena::pins_taken();
     PREFETCHED.with(|prefetched| prefetched.borrow_mut().clear());
     assert_eq!(cache.insert_many((0..64).map(|key| (key, key))), 64);
-    assert_eq!(crate::sharded_arena::pins_taken() - pins, 1);
+    assert_eq!(
+        crate::sharded_arena::pins_taken() - pins,
+        64 / INSERT_MANY_CHUNK
+    );
     let prefetched = PREFETCHED.with(std::cell::RefCell::take);
     assert_eq!(prefetched, homes, "an empty cache prefetches nothing else");
     for key in 0..64 {
         assert_eq!(cache.get(&key), Some(key));
     }
+}
+
+#[test]
+fn insert_many_waits_for_its_callers_pairs_unpinned() {
+    // The pairs may come from a channel or a file. A pin held while they do
+    // keeps every entry the whole cache removes meanwhile.
+    let cache = ShardedCache::<u64, u64>::new(1_000);
+    let mut pinned = Vec::new();
+    let pairs = (0..100_u64).map(|key| {
+        if crate::sharded_arena::pins_held() != 0 {
+            pinned.push(key);
+        }
+        (key, key)
+    });
+    assert_eq!(cache.insert_many(pairs), 100);
+    assert!(pinned.is_empty(), "pinned while pairs {pinned:?} came");
 }
 
 #[test]

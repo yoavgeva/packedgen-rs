@@ -1,4 +1,4 @@
-//! Inserting a batch under one pin at a time.
+//! Inserting a batch, a chunk to a pin.
 
 use std::hash::{BuildHasher, Hash};
 
@@ -21,9 +21,11 @@ where
     L: RemovalListener<K, V>,
 {
     /// Inserts each pair in order, as [`Self::insert`] would one at a time,
-    /// and returns how many values were cached. A batch takes one epoch pin,
-    /// refreshed between chunks of inserts, instead of one per insert, and
-    /// starts loading every key's home bucket before inserting the chunk.
+    /// and returns how many values were cached. A batch is inserted in
+    /// chunks of up to 32 pairs, each once `entries` has yielded all of it:
+    /// a chunk takes one epoch pin instead of one per insert, and starts
+    /// loading every key's home bucket before inserting. `entries` runs
+    /// between chunks, unpinned, so it may take its time.
     ///
     /// # Panics
     ///
@@ -37,15 +39,14 @@ where
             return 0;
         };
         let Some(second) = entries.next() else {
-            // Nothing to share: a chunk's buffer and pin refresh would cost
-            // a lone insert more than they save.
+            // Nothing to share: a chunk's buffer would cost a lone insert
+            // more than it saves.
             let (key, value) = first;
             return usize::from(self.insert(key, value));
         };
         let mut entries = [first, second].into_iter().chain(entries).peekable();
         let mut chunk = Vec::with_capacity(INSERT_MANY_CHUNK);
         let mut cached = 0;
-        let mut pinned: Option<EpochPin<'_>> = None;
         while entries.peek().is_some() {
             chunk.extend(
                 entries
@@ -57,23 +58,18 @@ where
                 let shard = self.shard(hash);
                 prefetch(&raw const shard.buckets[shard.home(hash)]);
             }
-            // The first chunk hashes before pinning, as an insert does. A
-            // pin held past two advances would hold back every removal
-            // since, the batch's own included, so later chunks refresh it.
-            let pin = if let Some(pin) = &mut pinned {
-                pin.refresh();
-                pin
-            } else {
-                pinned.insert(self.epochs.pin())
-            };
-            cached += self.insert_chunk(&mut chunk, pin);
+            // Pinned after hashing, as an insert is, and only until the
+            // chunk is in: a pin held while `entries` runs, or past two
+            // advances, would hold back every removal since, the batch's
+            // own included.
+            cached += self.insert_chunk(&mut chunk, self.epochs.pin());
         }
         cached
     }
 
-    /// Inserts the hashed pairs of `chunk` under `pin`, emptying it, and
-    /// returns how many values were cached.
-    fn insert_chunk(&self, chunk: &mut Vec<(u64, K, V)>, pin: &EpochPin<'_>) -> usize {
+    /// Inserts the hashed pairs of `chunk` under `pin`, emptying it, then
+    /// unpins, and returns how many values were cached.
+    fn insert_chunk(&self, chunk: &mut Vec<(u64, K, V)>, pin: EpochPin<'_>) -> usize {
         let mut cached = 0;
         let mut advance = false;
         let mut removed = Removed::new();
@@ -83,18 +79,20 @@ where
                 Origin::Write(self.lifetime()),
                 hash,
                 self.shard(hash),
-                pin,
+                &pin,
                 &mut removed,
             ));
             // While a backlog is due, a retirement reclaims twice what it
             // queues, within one reclamation batch: retiring more at
             // once would leave the backlog for good.
             if removed.len >= RECLAIM_BATCH / 2 {
-                advance |= self.retire_removed(&removed, pin);
+                advance |= self.retire_removed(&removed, &pin);
                 removed = Removed::new();
             }
         }
-        if self.retire_removed(&removed, pin) || advance {
+        advance |= self.retire_removed(&removed, &pin);
+        pin.unpin();
+        if advance {
             self.epochs.try_advance();
         }
         cached
