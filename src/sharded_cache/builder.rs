@@ -10,7 +10,11 @@ use crate::DefaultHashBuilder;
 use crate::sharded_arena::{Epochs, RetiredSlots, SlotStore};
 
 use super::ShardedCache;
+#[cfg(doc)]
+use super::ShardedCacheGuard;
 use super::bucket::{SLOTS, empty_table};
+#[cfg(doc)]
+use super::filters::Filters;
 use super::flight::FlightLane;
 use super::listener::{NoListener, RemovalListener};
 use super::shard::{Shard, share, weight_share};
@@ -86,6 +90,11 @@ impl ShardedCacheBuilder {
     /// allocated when the cache is built, about 8 bytes per entry, so a
     /// limit no allocation can hold aborts the process as any failed
     /// allocation does; there is no unbounded setting.
+    ///
+    /// The entries take slots of one region, which takes memory as they fill
+    /// it and spans at most 16 GiB. A cache whose slots need more keeps the
+    /// rest in small chunks allocated as needed, which reads reach more
+    /// slowly.
     #[must_use]
     pub fn new(max_entries: usize) -> Self {
         Self {
@@ -215,6 +224,11 @@ impl<W, S, L> ShardedCacheBuilder<W, S, L> {
     }
 
     /// Hashes keys with `hash_builder`.
+    ///
+    /// The hashes must vary in bits 32 to 39, which lookups compare before
+    /// any key. With a hasher that leaves them alike for all keys, such as
+    /// one whose hashes have 32 bits, the cache stays correct, but each
+    /// lookup compares the key with every one in its buckets.
     #[must_use]
     pub fn hasher<S2>(self, hash_builder: S2) -> ShardedCacheBuilder<W, S2, L> {
         ShardedCacheBuilder {

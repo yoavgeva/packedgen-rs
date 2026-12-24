@@ -20,7 +20,8 @@ where
     S: BuildHasher,
     L: RemovalListener<K, V>,
 {
-    /// Removes every entry. Inserts racing the sweep may survive it.
+    /// Removes every entry. Inserts racing the sweep may survive it. Later
+    /// writes, or [`Self::maintain`], drop the values.
     pub fn clear(&self) {
         for index in 0..self.shards.len() {
             let pin = self.epochs.pin();

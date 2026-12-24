@@ -10,6 +10,8 @@ use super::retire::Removed;
 use super::shard::{share, weight_share};
 use super::weighter::Weighter;
 use super::writer::PendingCounts;
+#[cfg(doc)]
+use super::{RemovalCause, ShardedCacheBuilder};
 
 /// The cache's limits as one resize left them, and which resize it was,
 /// counted from one.

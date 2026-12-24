@@ -7,6 +7,8 @@ use std::time::Duration;
 use crate::sharded_arena::{EpochPin, MAX_WEIGHT, drop_value, fill};
 
 use super::ShardedCache;
+#[cfg(doc)]
+use super::ShardedCacheBuilder;
 use super::bucket::SLOTS;
 use super::entry::{Handle, entry};
 use super::expiry::NEVER_EXPIRES;

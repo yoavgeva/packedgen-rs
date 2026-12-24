@@ -6,6 +6,8 @@ use std::sync::atomic::Ordering;
 use crate::sharded_arena::EpochPin;
 
 use super::ShardedCache;
+#[cfg(doc)]
+use super::ShardedCacheGuard;
 use super::entry::{Handle, entry};
 use super::listener::RemovalListener;
 use super::shard::ShardView;

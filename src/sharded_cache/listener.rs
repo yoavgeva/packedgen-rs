@@ -7,7 +7,8 @@ use super::ShardedCache;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum RemovalCause {
-    /// Evicted to keep its shard within the entry or weight limit.
+    /// Evicted to keep its shard within the entry or weight limit, or to
+    /// make room for a new key whose two buckets were both full.
     Size,
     /// Its time to live ran out. Expired entries leave when eviction, a
     /// replacement, or a removal reaches them.
@@ -25,11 +26,16 @@ pub enum RemovalCause {
 ///
 /// The cache calls the listener on the removing thread, after releasing the
 /// shard lock and before the entry can be reclaimed. Another thread may have
-/// inserted the key again by then. The listener may use the cache, except
-/// for loading the removed key through
+/// inserted the key again by then. The listener may use the cache, and
+/// resize it, except for loading the removed key through
 /// [`ShardedCache::get_or_insert_with`]: the removal can come from that
 /// key's own load on this thread, which the call would wait for. Dropping
 /// the cache calls no listener.
+///
+/// A write the listener makes calls it again, from within the first call,
+/// for what that write removes. So a listener that inserts on every
+/// [`RemovalCause::Size`] removal recurses without limit, until it runs out
+/// of stack: each insert into a full cache evicts another entry.
 pub trait RemovalListener<K, V> {
     /// Called once for each entry that leaves the cache.
     fn on_removal(&self, key: &K, value: &V, cause: RemovalCause);

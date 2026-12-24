@@ -6,6 +6,8 @@ use std::hash::{BuildHasher, Hash};
 use crate::sharded_arena::{EpochPin, Reclaimed};
 
 use super::ShardedCache;
+#[cfg(doc)]
+use super::ShardedCacheGuard;
 use super::entry::{Handle, entry};
 use super::listener::{RemovalCause, RemovalListener};
 #[cfg(test)]

@@ -155,8 +155,9 @@ pub(super) fn empty_table(buckets: usize) -> Box<[Bucket]> {
     table
 }
 
-/// A slot tag: eight hash bits other than the shard and home-bucket bits,
-/// never zero.
+/// A slot tag: bits 32 to 39 of the hash, never zero. The shard and the home
+/// bucket come from products that mix every hash bit, so keys that share
+/// both still differ in their tags if the hasher spreads these bits.
 #[inline]
 pub(super) fn tag(hash: u64) -> u8 {
     (hash >> 32).to_le_bytes()[0].max(1)

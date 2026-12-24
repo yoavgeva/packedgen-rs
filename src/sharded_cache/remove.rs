@@ -22,6 +22,9 @@ where
 {
     /// Removes `key`, returning whether it held a live value. An expired
     /// entry is removed too, but reported absent.
+    ///
+    /// Later writes drop the value once no reader can reach it, or
+    /// [`Self::maintain`] does.
     pub fn remove<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
@@ -125,7 +128,10 @@ where
     /// value it could not offer: a value read before an invalidation is not
     /// cached after it.
     ///
-    /// `remove` runs under the shard lock: it must not write to the cache.
+    /// `remove` runs under the shard lock, so it must not call anything that
+    /// locks a shard, or it deadlocks: no write, loader, iteration,
+    /// [`Self::retain`], resize, or [`Self::memory_used`]. Plain reads, such
+    /// as [`Self::get`], take no lock.
     #[allow(
         unsafe_code,
         reason = "dereferences handles published, then unpublished, under the shard lock"
