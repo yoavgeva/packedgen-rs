@@ -152,18 +152,18 @@ entry. Tables are sized once and never rebuilt.
     either joins the flight or sees the inserted value.
   - Writes supersede loads. An insert, replacement, removal, `remove_if`,
     clear, or drain unlists the flights of its keys under the shard lock and
-    marks them superseded, and `retain` every flight of each shard it
-    visits; the leader's insert, under the same lock, then caches nothing,
-    while its callers still get the value. `remove_if` does so even if it
-    removes nothing, and `retain` even if it keeps everything: neither can
-    offer its predicate a value still loading. A loader may read its source before an
-    invalidation (update the source, then remove the key) and insert after
-    it; without this the old value would stay cached. Callers that miss
-    after the write list a new flight and load afresh. A replacement finds
-    a live value and a flight together only under a time to idle, when a
-    stalled read revives an entry that expired meanwhile. A count of listed
-    flights, on the shard's limits line that inserts read anyway, spares
-    writes the lane when nothing loads.
+    marks them superseded, and `retain` every flight of each shard it visits;
+    the leader's insert, under the same lock, then caches nothing, while its
+    callers still get the value. `remove_if` does so even if it removes
+    nothing, and `retain` even if it keeps everything: neither can offer its
+    predicate a value still loading. A loader may read its source before an
+    invalidation (update the source, then remove the key) and insert after it;
+    without this the old value would stay cached. Callers that miss after the
+    write list a new flight and load afresh. A replacement finds a live value
+    and a flight together only under a time to idle, when a stalled read
+    revives an entry that expired meanwhile. A count of listed flights, on the
+    shard's limits line that inserts read anyway, spares writes the lane when
+    nothing loads.
   - If the loader fails or panics, the flight is abandoned and one waiter
     loads again with its own loader.
   - `get_or_insert_async` and `get_or_try_insert_async` share the flights.
@@ -290,15 +290,15 @@ entry. Tables are sized once and never rebuilt.
     lock. `get` and `evict` compile to the same instructions; the insert
     body to 1,229 against 1,234.
 - **Batched inserts.** `insert_many` inserts pairs in order, as single inserts
-  would, and returns how many it cached. It takes one epoch pin per chunk of
-  32 pairs instead of one per insert. A chunk's keys are hashed, and their
-  home buckets prefetched, before it is inserted. No pin is held between
-  chunks, while the caller's iterator runs: held across a long batch, or an
-  iterator that waits, it would block every advance past its epoch, and in a
-  test 49,500 removed entries waited, against 96 for single inserts. Removed entries are retired two at a time, so each
-  retirement can also drain two of a backlog. A call with one pair is a
-  plain insert. See "Batched inserts" under "Throughput against quick_cache
-  0.7" for its effect.
+  would, and returns how many it cached. It takes one epoch pin per chunk of 32
+  pairs instead of one per insert. A chunk's keys are hashed, and their home
+  buckets prefetched, before it is inserted. No pin is held between chunks,
+  while the caller's iterator runs: held across a long batch, or an iterator
+  that waits, it would block every advance past its epoch, and in a test 49,500
+  removed entries waited, against 96 for single inserts. Removed entries are
+  retired two at a time, so each retirement can also drain two of a backlog. A
+  call with one pair is a plain insert. See "Batched inserts" under "Throughput
+  against quick_cache 0.7" for its effect.
 
 ## Correctness evidence
 
