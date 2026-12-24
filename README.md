@@ -108,19 +108,23 @@ It offers:
   `get_or_try_insert_async`, which wait for that load without blocking, on
   any executor; `get_value_or_guard`, with a timeout, and
   `get_value_or_guard_async` hand the caller a guard to insert through
-  instead; a write to a key while it loads supersedes the load, so a value
-  read from its source before an invalidation is never cached after it;
+  instead; a write to a key while it loads supersedes the load, `remove_if`
+  and `retain` included, so a value read from its source before an
+  invalidation is never cached after it;
 - per-entry and default times to live, or a time to idle that reads extend;
 - hit, miss, eviction, and expiration counts;
-- a removal listener told why each entry left;
+- a removal listener told why each entry left, which may use the cache; one
+  that inserts on every `Size` eviction recurses without limit;
 - `iter` over cloned entries, or borrowed ones through `pin()`, and
   `retain`, whose predicate may write to the cache;
-- `remove_if`, which decides and removes under one lock, and `replace`,
-  which writes only a key that holds a live value;
+- `remove_if`, which decides and removes under one lock, so its predicate
+  must not call anything that locks a shard, and `replace`, which writes
+  only a key that holds a live value;
 - `drain`, and `memory_used`, which reports the table, entry slots,
   policy state, and bookkeeping in bytes;
 - `peek`, `contains_key`, `clear`, and `maintain`, which drops removed
-  values promptly after a burst of writes;
+  values promptly after a burst of writes; without it, later writes drop
+  them;
 - weighted limits, `set_capacity` and `set_max_weight` to resize at run
   time, and borrowed reads through `pin()`.
 
