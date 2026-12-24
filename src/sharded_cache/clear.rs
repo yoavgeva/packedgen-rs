@@ -84,21 +84,13 @@ where
             bucket
                 .meta
                 .store(meta & META_GENERATIONS, Ordering::Release);
-            for slot in 0..SLOTS {
-                let raw = bucket.exchange(slot, 0);
-                if raw != 0 {
-                    let handle = shard.handle(raw);
-                    // SAFETY: the exchange unpublished `handle` while `pin`
-                    // is held.
-                    let cause = if expiring && self.expired(unsafe { entry(pin, handle) }, &mut now)
-                    {
-                        writer.count_expiration();
-                        RemovalCause::Expired
-                    } else {
-                        RemovalCause::Explicit
-                    };
-                    removed.push(handle, cause);
-                }
+            let taken = (0..SLOTS).map(|slot| bucket.exchange(slot, 0));
+            for raw in taken.filter(|raw| *raw != 0) {
+                let handle = shard.handle(raw);
+                // SAFETY: the exchange unpublished `handle` while `pin`
+                // is held.
+                let expired = expiring && self.expired(unsafe { entry(pin, handle) }, &mut now);
+                removed.push(handle, writer.left_as(expired, RemovalCause::Explicit));
             }
         }
         writer.set_len(0);
@@ -146,6 +138,20 @@ where
             self.cache.epochs.try_advance();
         }
     }
+
+    /// Finishes the shard whose entries were all passed and empties the
+    /// next, or returns `None` past the last.
+    fn empty_next(&mut self) -> Option<()> {
+        self.finish_shard();
+        if self.next_shard == self.cache.shards.len() {
+            return None;
+        }
+        self.cache
+            .empty_shard(self.next_shard, &self.pin, &mut self.removed, true);
+        self.next_shard += 1;
+        self.yielded = 0;
+        Some(())
+    }
 }
 
 impl<K, V, W, S, L> Iterator for Drain<'_, K, V, W, S, L>
@@ -164,24 +170,17 @@ where
     )]
     fn next(&mut self) -> Option<(K, V)> {
         loop {
-            if let Some((handle, cause)) = self.removed.get(self.yielded) {
-                self.yielded += 1;
-                if cause == RemovalCause::Explicit {
-                    // SAFETY: unpublished by `empty_shard` while `pin` was
-                    // held, and `pin` has not refreshed since.
-                    let (key, value) = unsafe { entry(&self.pin, handle) }.value();
-                    return Some((key.clone(), value.clone()));
-                }
+            let Some((handle, cause)) = self.removed.get(self.yielded) else {
+                self.empty_next()?;
                 continue;
+            };
+            self.yielded += 1;
+            if cause == RemovalCause::Explicit {
+                // SAFETY: unpublished by `empty_shard` while `pin` was
+                // held, and `pin` has not refreshed since.
+                let (key, value) = unsafe { entry(&self.pin, handle) }.value();
+                return Some((key.clone(), value.clone()));
             }
-            self.finish_shard();
-            if self.next_shard == self.cache.shards.len() {
-                return None;
-            }
-            self.cache
-                .empty_shard(self.next_shard, &self.pin, &mut self.removed, true);
-            self.next_shard += 1;
-            self.yielded = 0;
         }
     }
 }

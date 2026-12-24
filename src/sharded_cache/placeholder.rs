@@ -175,26 +175,24 @@ where
             return Ok(value);
         }
         let lane = &self.flights[self.shard_index(hash)];
-        loop {
-            match self.join_or_lead(lane, key, hash) {
+        let led = loop {
+            let joined = match self.join_or_lead(lane, key, hash) {
                 Missed::Found(value) => return Ok(value),
-                Missed::Wait(flight) => {
-                    let wait = FlightWait {
-                        flight: &flight,
-                        waker: None,
-                    };
-                    if let Some(value) = wait.await {
-                        return Ok(value);
-                    }
-                }
-                Missed::Lead(flight) => {
-                    return Err(PlaceholderGuard {
-                        cache: self,
-                        landing: self.landing(flight),
-                        key: key.to_owned(),
-                    });
-                }
+                Missed::Wait(flight) => flight,
+                Missed::Lead(flight) => break flight,
+            };
+            let wait = FlightWait {
+                flight: &joined,
+                waker: None,
+            };
+            if let Some(value) = wait.await {
+                return Ok(value);
             }
-        }
+        };
+        Err(PlaceholderGuard {
+            cache: self,
+            landing: self.landing(led),
+            key: key.to_owned(),
+        })
     }
 }

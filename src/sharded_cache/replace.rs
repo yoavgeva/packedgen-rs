@@ -53,38 +53,37 @@ where
         // Taken before locking, as inserts take theirs; filled only once a
         // live value is found, and otherwise given back unwritten.
         let (slot, raw) = self.slots.take();
-        {
-            let mut writer = shard.lock();
-            let found = shard.find(hash, |current| {
-                // SAFETY: published in this table while `pin` is held.
-                unsafe { entry(&pin, current) }.value().0 == key
-            });
-            let Some((index, _)) = found.filter(|(_, current)| {
-                // SAFETY: as above.
-                !self.expired(unsafe { entry(&pin, *current) }, &mut now)
-            }) else {
-                drop(writer);
-                self.slots.give(&[slot]);
-                return Err((key, value));
+        let mut writer = shard.lock();
+        let found = shard.find(hash, |current| {
+            // SAFETY: published in this table while `pin` is held.
+            unsafe { entry(&pin, current) }.value().0 == key
+        });
+        let Some((index, _)) = found.filter(|(_, current)| {
+            // SAFETY: as above.
+            !self.expired(unsafe { entry(&pin, *current) }, &mut now)
+        }) else {
+            drop(writer);
+            self.slots.give(&[slot]);
+            return Err((key, value));
+        };
+        // SAFETY: `take` handed this vacant slot to this caller alone,
+        // and nothing reaches it before the exchange publishes it.
+        unsafe { fill(slot, (key, value), compact_weight, expires_at) };
+        let handle = Handle { raw, slot };
+        let previous = shard.handle(shard.bucket(index).exchange(index % SLOTS, raw));
+        // SAFETY: the exchange unpublished `previous` while `pin` is held.
+        let previous_entry = unsafe { entry(&pin, previous) };
+        writer.set_weight(writer.weight() - previous_entry.weight() + weight);
+        removed.push(previous, RemovalCause::Replaced);
+        while writer.weight() > shard.limits.weight() {
+            let Some((victim, cause)) =
+                self.evict(shard, &mut writer, &pin, Some(handle), &mut now)
+            else {
+                break;
             };
-            // SAFETY: `take` handed this vacant slot to this caller alone,
-            // and nothing reaches it before the exchange publishes it.
-            unsafe { fill(slot, (key, value), compact_weight, expires_at) };
-            let handle = Handle { raw, slot };
-            let previous = shard.handle(shard.bucket(index).exchange(index % SLOTS, raw));
-            // SAFETY: the exchange unpublished `previous` while `pin` is held.
-            let previous_entry = unsafe { entry(&pin, previous) };
-            writer.set_weight(writer.weight() - previous_entry.weight() + weight);
-            removed.push(previous, RemovalCause::Replaced);
-            while writer.weight() > shard.limits.weight() {
-                let Some((victim, cause)) =
-                    self.evict(shard, &mut writer, &pin, Some(handle), &mut now)
-                else {
-                    break;
-                };
-                removed.push(victim, cause);
-            }
+            removed.push(victim, cause);
         }
+        drop(writer);
         self.after_write(&removed, pin);
         Ok(())
     }

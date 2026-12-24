@@ -3,6 +3,8 @@
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash};
 
+use crate::sharded_arena::EpochPin;
+
 use super::ShardedCache;
 use super::entry::entry;
 use super::listener::{RemovalCause, RemovalListener};
@@ -43,30 +45,23 @@ where
         let pin = self.epochs.pin();
         let mut removed = Removed::new();
         let mut live = false;
-        {
-            let mut writer = shard.lock();
-            if writer.loads() != 0 {
-                self.supersede_loads(hash, key);
-            }
-            let found = shard.find(hash, |handle| {
-                // SAFETY: published in this table while `pin` is held.
-                unsafe { entry(&pin, handle) }.value().0.borrow() == key
-            });
-            if let Some((index, _)) = found {
-                let handle = shard.clear(index);
-                // SAFETY: the clear unpublished `handle` while `pin` is held.
-                let removed_entry = unsafe { entry(&pin, handle) };
-                writer.left(removed_entry.weight());
-                live = !self.expired(removed_entry, &mut None);
-                let cause = if live {
-                    cause
-                } else {
-                    writer.count_expiration();
-                    RemovalCause::Expired
-                };
-                removed.push(handle, cause);
-            }
+        let mut writer = shard.lock();
+        if writer.loads() != 0 {
+            self.supersede_loads(hash, key);
         }
+        let found = shard.find(hash, |handle| {
+            // SAFETY: published in this table while `pin` is held.
+            unsafe { entry(&pin, handle) }.value().0.borrow() == key
+        });
+        if let Some((index, _)) = found {
+            let handle = shard.clear(index);
+            // SAFETY: the clear unpublished `handle` while `pin` is held.
+            let removed_entry = unsafe { entry(&pin, handle) };
+            writer.left(removed_entry.weight());
+            live = !self.expired(removed_entry, &mut None);
+            removed.push(handle, writer.left_as(!live, cause));
+        }
+        drop(writer);
         self.after_write(&removed, pin);
         live
     }
@@ -90,34 +85,27 @@ where
         let shard = self.shard(hash);
         let pin = self.epochs.pin();
         let mut removed = Removed::new();
-        let mut live = false;
-        {
-            let mut writer = shard.lock();
-            let found = shard.find(hash, |handle| {
-                // SAFETY: published in this table while `pin` is held.
-                unsafe { entry(&pin, handle) }.value().0.borrow() == key
-            });
-            if let Some((index, handle)) = found {
-                // SAFETY: as above; the lock keeps it published until the
-                // clear below, which `pin` outlives.
-                let current = unsafe { entry(&pin, handle) };
-                let expired = self.expired(current, &mut None);
-                if expired || remove(&current.value().1) {
-                    let handle = shard.clear(index);
-                    writer.left(current.weight());
-                    let cause = if expired {
-                        writer.count_expiration();
-                        RemovalCause::Expired
-                    } else {
-                        live = true;
-                        RemovalCause::Explicit
-                    };
-                    removed.push(handle, cause);
-                }
-            }
+        let mut writer = shard.lock();
+        let found = shard.find(hash, |handle| {
+            // SAFETY: published in this table while `pin` is held.
+            unsafe { entry(&pin, handle) }.value().0.borrow() == key
+        });
+        let Some((index, handle)) = found else {
+            return false;
+        };
+        // SAFETY: as above; the lock keeps it published until the
+        // clear below, which `pin` outlives.
+        let current = unsafe { entry(&pin, handle) };
+        let expired = self.expired(current, &mut None);
+        if !expired && !remove(&current.value().1) {
+            return false;
         }
+        let handle = shard.clear(index);
+        writer.left(current.weight());
+        removed.push(handle, writer.left_as(expired, RemovalCause::Explicit));
+        drop(writer);
         self.after_write(&removed, pin);
-        live
+        !expired
     }
 
     /// Keeps only the entries for which `keep` returns true, and removes
@@ -130,7 +118,7 @@ where
     /// hears [`RemovalCause::Explicit`] for each rejected entry.
     #[allow(
         unsafe_code,
-        reason = "reads entries copied from the table, and unpublishes them, under the call's pin"
+        reason = "reads entries copied from the table under the call's pin"
     )]
     pub fn retain(&self, mut keep: impl FnMut(&K, &V) -> bool) {
         let mut handles = Vec::new();
@@ -139,44 +127,51 @@ where
             let pin = self.epochs.pin();
             self.copy_shard(index, &mut handles);
             let mut now = None;
-            for raw in handles.drain(..) {
+            doomed.extend(handles.drain(..).filter_map(|raw| {
                 // SAFETY: copied from the table, under its shard's lock,
                 // while `pin` was held.
                 let entry = unsafe { entry(&pin, self.published(raw)) };
                 let (key, value) = entry.value();
-                if self.expired(entry, &mut now) || !keep(key, value) {
-                    doomed.push((self.hash(key), raw));
-                }
+                (self.expired(entry, &mut now) || !keep(key, value)).then(|| (self.hash(key), raw))
+            }));
+            if !doomed.is_empty() {
+                self.remove_copied(index, &mut doomed, pin, now);
             }
-            if doomed.is_empty() {
-                continue;
-            }
-            let shard = self.view(index);
-            let mut removed = Removed::new();
-            {
-                let mut writer = shard.lock();
-                for (hash, raw) in doomed.drain(..) {
-                    // Still published, though perhaps moved to its other
-                    // bucket; `pin` keeps its handle from naming another
-                    // entry meanwhile.
-                    let Some((slot, _)) = shard.find(hash, |current| current.raw == raw) else {
-                        continue;
-                    };
-                    let handle = shard.clear(slot);
-                    // SAFETY: the clear unpublished `handle` while `pin` is
-                    // held.
-                    let removed_entry = unsafe { entry(&pin, handle) };
-                    writer.left(removed_entry.weight());
-                    let cause = if self.expired(removed_entry, &mut now) {
-                        writer.count_expiration();
-                        RemovalCause::Expired
-                    } else {
-                        RemovalCause::Explicit
-                    };
-                    removed.push(handle, cause);
-                }
-            }
-            self.after_write(&removed, pin);
         }
+    }
+
+    /// Removes the entries that `doomed` names by hash and handle, as
+    /// copied from shard `index` under `pin`, unless they left since.
+    #[allow(
+        unsafe_code,
+        reason = "reads entries unpublished under the shard lock while `pin` is held"
+    )]
+    fn remove_copied(
+        &self,
+        index: usize,
+        doomed: &mut Vec<(u64, u32)>,
+        pin: EpochPin<'_>,
+        mut now: Option<u64>,
+    ) {
+        let shard = self.view(index);
+        let mut removed = Removed::new();
+        let mut writer = shard.lock();
+        for (hash, raw) in doomed.drain(..) {
+            // Still published, though perhaps moved to its other
+            // bucket; `pin` keeps its handle from naming another
+            // entry meanwhile.
+            let Some((slot, _)) = shard.find(hash, |current| current.raw == raw) else {
+                continue;
+            };
+            let handle = shard.clear(slot);
+            // SAFETY: the clear unpublished `handle` while `pin` is
+            // held.
+            let removed_entry = unsafe { entry(&pin, handle) };
+            writer.left(removed_entry.weight());
+            let expired = self.expired(removed_entry, &mut now);
+            removed.push(handle, writer.left_as(expired, RemovalCause::Explicit));
+        }
+        drop(writer);
+        self.after_write(&removed, pin);
     }
 }

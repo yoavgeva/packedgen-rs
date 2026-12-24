@@ -71,41 +71,44 @@ where
         let capacity = self.capacity.load(Ordering::Relaxed);
         let max_weight = self.max_weight.load(Ordering::Relaxed);
         for index in 0..shards {
-            let shard = self.view(index);
-            let pin = self.epochs.pin();
-            let mut removed = Removed::new();
-            let mut now = None;
-            {
-                let mut writer = shard.lock();
-                let capacity = share(capacity, shards, index);
-                if capacity != shard.limits.capacity() {
-                    shard.limits.set_capacity(capacity);
-                    writer.main.grow(shard.limits.main_limit() + 1);
-                    let target = writer
-                        .filters
-                        .probation_target()
-                        .clamp(1, shard.limits.probation_max());
-                    writer.filters = Filters::new(capacity, target);
-                    shard.state.sketch.resize(capacity);
-                    // The victims' average and the pending counts were
-                    // taken in the old sketch.
-                    writer.victim_counts = 0;
-                    writer.pending = PendingCounts::default();
-                }
-                shard
-                    .limits
-                    .weight
-                    .store(weight_share(max_weight, shards, index), Ordering::Relaxed);
-                while writer.len() > capacity || writer.weight() > shard.limits.weight() {
-                    let Some((victim, cause)) =
-                        self.evict(shard, &mut writer, &pin, None, &mut now)
-                    else {
-                        break;
-                    };
-                    removed.push(victim, cause);
-                }
-            }
-            self.after_write(&removed, pin);
+            self.limit_shard(
+                index,
+                share(capacity, shards, index),
+                weight_share(max_weight, shards, index),
+            );
         }
+    }
+
+    /// Limits shard `index` to `capacity` entries and `max_weight`, under
+    /// its lock, and evicts from it until it is within them.
+    fn limit_shard(&self, index: usize, capacity: usize, max_weight: u64) {
+        let shard = self.view(index);
+        let pin = self.epochs.pin();
+        let mut removed = Removed::new();
+        let mut now = None;
+        let mut writer = shard.lock();
+        if capacity != shard.limits.capacity() {
+            shard.limits.set_capacity(capacity);
+            writer.main.grow(shard.limits.main_limit() + 1);
+            let target = writer
+                .filters
+                .probation_target()
+                .clamp(1, shard.limits.probation_max());
+            writer.filters = Filters::new(capacity, target);
+            shard.state.sketch.resize(capacity);
+            // The victims' average and the pending counts were
+            // taken in the old sketch.
+            writer.victim_counts = 0;
+            writer.pending = PendingCounts::default();
+        }
+        shard.limits.weight.store(max_weight, Ordering::Relaxed);
+        while writer.len() > capacity || writer.weight() > shard.limits.weight() {
+            let Some((victim, cause)) = self.evict(shard, &mut writer, &pin, None, &mut now) else {
+                break;
+            };
+            removed.push(victim, cause);
+        }
+        drop(writer);
+        self.after_write(&removed, pin);
     }
 }

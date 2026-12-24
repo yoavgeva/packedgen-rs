@@ -170,13 +170,12 @@ where
     /// resident hits 23% on Apple Silicon.
     #[allow(
         clippy::inline_always,
-        clippy::manual_hash_one,
         reason = "`hash_one` and a hinted helper alike can stay out of line"
     )]
     #[inline(always)]
     pub(super) fn hash<Q: Hash + ?Sized>(&self, key: &Q) -> u64 {
         let mut state = self.hash_builder.build_hasher();
-        key.hash(&mut state);
+        Q::hash(key, &mut state);
         state.finish()
     }
 }

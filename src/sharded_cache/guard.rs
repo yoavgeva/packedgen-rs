@@ -8,6 +8,7 @@ use crate::sharded_arena::EpochPin;
 
 use super::ShardedCache;
 use super::entry::entry;
+use super::iterate::Walk;
 use super::listener::{NoListener, RemovalListener};
 use super::weighter::{UnitWeighter, Weighter};
 
@@ -60,41 +61,55 @@ where
 
     /// Iterates over the live entries, borrowed until this guard refreshes,
     /// shard by shard; see [`ShardedCache::iter`] for what it visits.
-    #[allow(
-        unsafe_code,
-        reason = "reads entries copied from the table under the guard's pin"
-    )]
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
-        let cache = self.cache;
-        let pin = &self.pin;
-        let mut handles = Vec::new();
-        let mut next_shard = 0;
-        let mut now = None;
-        std::iter::from_fn(move || {
-            loop {
-                if let Some(raw) = handles.pop() {
-                    // SAFETY: copied from the table, under its shard's lock,
-                    // while `pin` was held; the borrow of the guard keeps it
-                    // from refreshing.
-                    let entry = unsafe { entry(pin, cache.published(raw)) };
-                    if !cache.expired(entry, &mut now) {
-                        let (key, value) = entry.value();
-                        return Some((key, value));
-                    }
-                    continue;
-                }
-                if next_shard == cache.shards.len() {
-                    return None;
-                }
-                cache.copy_shard(next_shard, &mut handles);
-                next_shard += 1;
-            }
-        })
+        GuardIter {
+            cache: self.cache,
+            pin: &self.pin,
+            walk: Walk::default(),
+        }
     }
 
     /// Lets entries retired since the guard pinned be reclaimed.
     pub fn refresh(&mut self) {
         self.pin.refresh();
+    }
+}
+
+/// Yields the live entries, borrowed; see [`ShardedCacheGuard::iter`].
+struct GuardIter<'guard, K, V, W, S, L> {
+    cache: &'guard ShardedCache<K, V, W, S, L>,
+    pin: &'guard EpochPin<'guard>,
+    walk: Walk,
+}
+
+impl<'guard, K, V, W, S, L> Iterator for GuardIter<'guard, K, V, W, S, L>
+where
+    K: Hash + Eq,
+    W: Weighter<K, V>,
+    S: BuildHasher,
+    L: RemovalListener<K, V>,
+{
+    type Item = (&'guard K, &'guard V);
+
+    #[allow(
+        unsafe_code,
+        reason = "reads entries copied from the table under the guard's pin"
+    )]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let Some(raw) = self.walk.handles.pop() else {
+                self.cache.walk_on(&mut self.walk)?;
+                continue;
+            };
+            // SAFETY: copied from the table, under its shard's lock,
+            // while `pin` was held; the borrow of the guard keeps it
+            // from refreshing.
+            let entry = unsafe { entry(self.pin, self.cache.published(raw)) };
+            if !self.cache.expired(entry, &mut self.walk.now) {
+                let (key, value) = entry.value();
+                return Some((key, value));
+            }
+        }
     }
 }
 

@@ -17,6 +17,7 @@ use super::probes::{RELOCATIONS, WINDOW_EVICTIONS};
 use super::retire::Removed;
 use super::shard::ShardView;
 use super::weighter::Weighter;
+use super::writer::LockedShard;
 
 /// Where an inserted value comes from.
 pub(super) enum Origin<'flight, K, V> {
@@ -34,6 +35,14 @@ impl<K, V> Clone for Origin<'_, K, V> {
 }
 
 impl<K, V> Copy for Origin<'_, K, V> {}
+
+/// An entry an insert is about to publish: its key's hash, its handle, and
+/// its weight.
+struct Arrival<T> {
+    hash: u64,
+    handle: Handle<T>,
+    weight: u64,
+}
 
 impl<K, V, W, S, L> ShardedCache<K, V, W, S, L>
 where
@@ -79,8 +88,7 @@ where
         let pin = self.epochs.pin();
         let mut removed = Removed::new();
         let inserted = self.insert_pinned(
-            key,
-            value,
+            (key, value),
             Origin::Write(ttl),
             hash,
             shard,
@@ -98,8 +106,7 @@ where
         let pin = self.epochs.pin();
         let mut removed = Removed::new();
         let inserted = self.insert_pinned(
-            key,
-            value,
+            (key, value),
             Origin::Load(flight),
             flight.hash,
             self.shard(flight.hash),
@@ -112,11 +119,8 @@ where
 
     /// Inserts under `pin` into `shard`, `hash`'s, pushing what the insert
     /// unpublished to `removed` for the caller to retire while still pinned.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "callers find the shard before pinning: after the pin's fence it was found again, \
-                  14 more instructions per insert"
-    )]
+    /// Callers find the shard before pinning: after the pin's fence it was
+    /// found again, 14 more instructions per insert.
     #[allow(
         clippy::inline_always,
         reason = "`insert`'s body; out of line, the key and value passed through memory"
@@ -128,8 +132,7 @@ where
     #[inline(always)]
     pub(super) fn insert_pinned(
         &self,
-        key: K,
-        value: V,
+        (key, value): (K, V),
         origin: Origin<'_, K, V>,
         hash: u64,
         shard: ShardView<'_, (K, V)>,
@@ -153,7 +156,6 @@ where
             return false;
         };
         let expires_at = ttl.map_or(NEVER_EXPIRES, |ttl| self.deadline(ttl));
-        let mut now = None;
         let (slot, raw) = self.slots.take();
         // SAFETY: `take` handed this vacant slot to this caller alone, and
         // nothing can reach it before it is published below.
@@ -161,87 +163,128 @@ where
         let handle = Handle { raw, slot };
         // SAFETY: the caller's own filled slot, published below or never.
         let key = &unsafe { entry(pin, handle) }.value().0;
-        {
-            let mut writer = shard.lock();
-            if !self.supersede_for_write(writer.loads(), hash, key, landing) {
-                drop(writer);
-                // SAFETY: the caller's own slot, filled above and never
-                // published.
-                unsafe { drop_value(slot) };
-                self.slots.give(&[slot]);
-                return false;
-            }
-            let found = shard.find(hash, |current| {
-                // SAFETY: published in this table while `pin` is held.
-                unsafe { entry(pin, current) }.value().0 == *key
-            });
-            if let Some((index, _)) = found {
-                let previous =
-                    shard.handle(shard.bucket(index).exchange(index % SLOTS, handle.raw));
-                // SAFETY: the exchange unpublished `previous` while `pin` is
-                // held.
-                let previous_entry = unsafe { entry(pin, previous) };
-                let reweighed = writer.weight() - previous_entry.weight() + weight;
-                writer.set_weight(reweighed);
-                let cause = if self.expired(previous_entry, &mut now) {
-                    writer.count_expiration();
-                    RemovalCause::Expired
-                } else {
-                    RemovalCause::Replaced
-                };
-                removed.push(previous, cause);
-                while writer.weight() > shard.limits.weight() {
-                    let Some((victim, cause)) =
-                        self.evict(shard, &mut writer, pin, Some(handle), &mut now)
-                    else {
-                        break;
-                    };
-                    removed.push(victim, cause);
-                }
-            } else {
-                let counters = shard.state.sketch.counters(hash);
-                if writer.over_limit(weight) {
-                    shard.prefetch_eviction(&writer, hash, counters);
-                }
-                while writer.over_limit(weight) {
-                    let Some((victim, cause)) = self.evict(shard, &mut writer, pin, None, &mut now)
-                    else {
-                        break;
-                    };
-                    removed.push(victim, cause);
-                }
-                let index = if let Some(index) = shard.place(hash, handle) {
-                    index
-                } else {
-                    // Both candidate buckets are full: move a resident key to
-                    // its other bucket, or else evict one of them.
-                    if shard.relocate_candidate(&mut writer, hash) {
-                        #[cfg(test)]
-                        RELOCATIONS.with(|count| count.set(count.get() + 1));
-                    } else {
-                        #[cfg(test)]
-                        WINDOW_EVICTIONS.with(|count| count.set(count.get() + 1));
-                        let (victim, cause) =
-                            self.evict_candidate(shard, &mut writer, pin, hash, &mut now);
-                        removed.push(victim, cause);
-                    }
-                    let placed = shard.place(hash, handle);
-                    assert!(
-                        placed.is_some(),
-                        "relocation or eviction frees a candidate slot"
-                    );
-                    placed.unwrap_or_default()
-                };
-                writer.entered(weight);
-                let count = shard.state.sketch.count(counters);
-                // Remembered from a recent eviction and missed often enough,
-                // it skips probation.
-                let main = writer.filters.admit(hash, shard.limits.probation_max())
-                    && writer.admits_remembered(count);
-                writer.enroll(shard, hash, shard.record(index), handle.raw, main, count);
-            }
+        let mut writer = shard.lock();
+        if !self.supersede_for_write(writer.loads(), hash, key, landing) {
+            drop(writer);
+            // SAFETY: the caller's own slot, filled above and never
+            // published.
+            unsafe { drop_value(slot) };
+            self.slots.give(&[slot]);
+            return false;
+        }
+        let found = shard.find(hash, |current| {
+            // SAFETY: published in this table while `pin` is held.
+            unsafe { entry(pin, current) }.value().0 == *key
+        });
+        let arrival = Arrival {
+            hash,
+            handle,
+            weight,
+        };
+        if let Some((index, _)) = found {
+            self.take_over(shard, &mut writer, index, arrival, pin, removed);
+        } else {
+            self.enter(shard, &mut writer, arrival, pin, removed);
         }
         true
+    }
+
+    /// Publishes `arrival` in slot `index` in place of its key's previous
+    /// entry, and evicts others until the shard is within its weight limit.
+    #[allow(
+        clippy::inline_always,
+        reason = "part of the insert body, which inlines into each caller"
+    )]
+    #[allow(
+        unsafe_code,
+        reason = "reads the entry it unpublishes under the shard lock"
+    )]
+    #[inline(always)]
+    fn take_over(
+        &self,
+        shard: ShardView<'_, (K, V)>,
+        writer: &mut LockedShard<'_>,
+        index: usize,
+        Arrival { handle, weight, .. }: Arrival<(K, V)>,
+        pin: &EpochPin<'_>,
+        removed: &mut Removed<(K, V)>,
+    ) {
+        let mut now = None;
+        let previous = shard.handle(shard.bucket(index).exchange(index % SLOTS, handle.raw));
+        // SAFETY: the exchange unpublished `previous` while `pin` is
+        // held.
+        let previous_entry = unsafe { entry(pin, previous) };
+        let reweighed = writer.weight() - previous_entry.weight() + weight;
+        writer.set_weight(reweighed);
+        let expired = self.expired(previous_entry, &mut now);
+        removed.push(previous, writer.left_as(expired, RemovalCause::Replaced));
+        while writer.weight() > shard.limits.weight() {
+            let Some((victim, cause)) = self.evict(shard, writer, pin, Some(handle), &mut now)
+            else {
+                break;
+            };
+            removed.push(victim, cause);
+        }
+    }
+
+    /// Publishes `arrival`, whose key the shard does not hold, evicting to
+    /// make room for it.
+    #[allow(
+        clippy::inline_always,
+        reason = "part of the insert body, which inlines into each caller"
+    )]
+    #[inline(always)]
+    fn enter(
+        &self,
+        shard: ShardView<'_, (K, V)>,
+        writer: &mut LockedShard<'_>,
+        Arrival {
+            hash,
+            handle,
+            weight,
+        }: Arrival<(K, V)>,
+        pin: &EpochPin<'_>,
+        removed: &mut Removed<(K, V)>,
+    ) {
+        let mut now = None;
+        let counters = shard.state.sketch.counters(hash);
+        if writer.over_limit(weight) {
+            shard.prefetch_eviction(writer, hash, counters);
+        }
+        while writer.over_limit(weight) {
+            let Some((victim, cause)) = self.evict(shard, writer, pin, None, &mut now) else {
+                break;
+            };
+            removed.push(victim, cause);
+        }
+        let index = if let Some(index) = shard.place(hash, handle) {
+            index
+        } else {
+            // Both candidate buckets are full: move a resident key to
+            // its other bucket, or else evict one of them.
+            if shard.relocate_candidate(writer, hash) {
+                #[cfg(test)]
+                RELOCATIONS.with(|count| count.set(count.get() + 1));
+            } else {
+                #[cfg(test)]
+                WINDOW_EVICTIONS.with(|count| count.set(count.get() + 1));
+                let (victim, cause) = self.evict_candidate(shard, writer, pin, hash, &mut now);
+                removed.push(victim, cause);
+            }
+            let placed = shard.place(hash, handle);
+            assert!(
+                placed.is_some(),
+                "relocation or eviction frees a candidate slot"
+            );
+            placed.unwrap_or_default()
+        };
+        writer.entered(weight);
+        let count = shard.state.sketch.count(counters);
+        // Remembered from a recent eviction and missed often enough,
+        // it skips probation.
+        let main = writer.filters.admit(hash, shard.limits.probation_max())
+            && writer.admits_remembered(count);
+        writer.enroll(shard, hash, shard.record(index), handle.raw, main, count);
     }
 
     /// Supersedes the loads of `key`, which a write is about to store under

@@ -83,25 +83,21 @@ where
             return Ok(value);
         }
         let lane = &self.flights[self.shard_index(hash)];
-        let mut load = Some(load);
-        loop {
-            match self.join_or_lead(lane, key, hash) {
+        let led = loop {
+            let joined = match self.join_or_lead(lane, key, hash) {
                 Missed::Found(value) => return Ok(value),
-                Missed::Wait(flight) => {
-                    if let Some(value) = flight.wait() {
-                        return Ok(value);
-                    }
-                }
-                Missed::Lead(flight) => {
-                    let mut landing = self.landing(flight);
-                    let load = load.take().expect("a caller leads at most one load");
-                    let value = load()?;
-                    self.insert_loaded(&landing.flight, key.to_owned(), value.clone());
-                    landing.loaded = Some(value.clone());
-                    return Ok(value);
-                }
+                Missed::Wait(flight) => flight,
+                Missed::Lead(flight) => break flight,
+            };
+            if let Some(value) = joined.wait() {
+                return Ok(value);
             }
-        }
+        };
+        let mut landing = self.landing(led);
+        let value = load()?;
+        self.insert_loaded(&landing.flight, key.to_owned(), value.clone());
+        landing.loaded = Some(value.clone());
+        Ok(value)
     }
 
     /// Returns the value cached for `key`, or awaits `load` and caches its
@@ -153,30 +149,26 @@ where
             return Ok(value);
         }
         let lane = &self.flights[self.shard_index(hash)];
-        let mut load = Some(load);
-        loop {
-            match self.join_or_lead(lane, key, hash) {
+        let led = loop {
+            let joined = match self.join_or_lead(lane, key, hash) {
                 Missed::Found(value) => return Ok(value),
-                Missed::Wait(flight) => {
-                    let wait = FlightWait {
-                        flight: &flight,
-                        waker: None,
-                    };
-                    if let Some(value) = wait.await {
-                        return Ok(value);
-                    }
-                }
-                Missed::Lead(flight) => {
-                    // Dropped with the future, the landing abandons the load.
-                    let mut landing = self.landing(flight);
-                    let load = load.take().expect("a caller leads at most one load");
-                    let value = load.await?;
-                    self.insert_loaded(&landing.flight, key.to_owned(), value.clone());
-                    landing.loaded = Some(value.clone());
-                    return Ok(value);
-                }
+                Missed::Wait(flight) => flight,
+                Missed::Lead(flight) => break flight,
+            };
+            let wait = FlightWait {
+                flight: &joined,
+                waker: None,
+            };
+            if let Some(value) = wait.await {
+                return Ok(value);
             }
-        }
+        };
+        // Dropped with the future, the landing abandons the load.
+        let mut landing = self.landing(led);
+        let value = load.await?;
+        self.insert_loaded(&landing.flight, key.to_owned(), value.clone());
+        landing.loaded = Some(value.clone());
+        Ok(value)
     }
 
     /// Joins the flight loading `key`, or lists a new one for this caller to

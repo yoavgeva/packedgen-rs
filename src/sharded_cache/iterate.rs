@@ -3,10 +3,61 @@
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::Ordering;
 
+use crate::sharded_arena::EpochPin;
+
 use super::ShardedCache;
 use super::entry::{Handle, entry};
 use super::listener::RemovalListener;
 use super::weighter::Weighter;
+
+/// How far an iteration came: the handles it copied from the shard it is in
+/// and has not yielded, and the shard it copies next.
+#[derive(Default)]
+pub(super) struct Walk {
+    pub(super) handles: Vec<u32>,
+    next_shard: usize,
+    pub(super) now: Option<u64>,
+}
+
+/// Yields clones of the live entries; see [`ShardedCache::iter`].
+struct Iter<'cache, K, V, W, S, L> {
+    cache: &'cache ShardedCache<K, V, W, S, L>,
+    pin: EpochPin<'cache>,
+    walk: Walk,
+}
+
+impl<K, V, W, S, L> Iterator for Iter<'_, K, V, W, S, L>
+where
+    K: Hash + Eq + Clone,
+    V: Clone,
+    W: Weighter<K, V>,
+    S: BuildHasher,
+    L: RemovalListener<K, V>,
+{
+    type Item = (K, V);
+
+    #[allow(
+        unsafe_code,
+        reason = "reads entries copied from the table under the iterator's pin"
+    )]
+    fn next(&mut self) -> Option<(K, V)> {
+        loop {
+            let Some(raw) = self.walk.handles.pop() else {
+                // The previous shard's entries were cloned already.
+                self.pin.refresh();
+                self.cache.walk_on(&mut self.walk)?;
+                continue;
+            };
+            // SAFETY: copied from the table, under its shard's lock,
+            // while `pin` was held, and `pin` has not refreshed since.
+            let entry = unsafe { entry(&self.pin, self.cache.published(raw)) };
+            if !self.cache.expired(entry, &mut self.walk.now) {
+                let (key, value) = entry.value();
+                return Some((key.clone(), value.clone()));
+            }
+        }
+    }
+}
 
 impl<K, V, W, S, L> ShardedCache<K, V, W, S, L>
 where
@@ -23,40 +74,27 @@ where
     /// neither marked as read nor counted in the statistics. The iterator
     /// pins the cache, refreshing the pin between shards; see
     /// [`ShardedCacheGuard::iter`] to borrow the entries instead.
-    #[allow(
-        unsafe_code,
-        reason = "reads entries copied from the table under the iterator's pin"
-    )]
     pub fn iter(&self) -> impl Iterator<Item = (K, V)> + '_
     where
         K: Clone,
         V: Clone,
     {
-        let mut pin = self.epochs.pin();
-        let mut handles = Vec::new();
-        let mut next_shard = 0;
-        let mut now = None;
-        std::iter::from_fn(move || {
-            loop {
-                if let Some(raw) = handles.pop() {
-                    // SAFETY: copied from the table, under its shard's lock,
-                    // while `pin` was held, and `pin` has not refreshed since.
-                    let entry = unsafe { entry(&pin, self.published(raw)) };
-                    if !self.expired(entry, &mut now) {
-                        let (key, value) = entry.value();
-                        return Some((key.clone(), value.clone()));
-                    }
-                    continue;
-                }
-                if next_shard == self.shards.len() {
-                    return None;
-                }
-                // The previous shard's entries were cloned already.
-                pin.refresh();
-                self.copy_shard(next_shard, &mut handles);
-                next_shard += 1;
-            }
-        })
+        Iter {
+            cache: self,
+            pin: self.epochs.pin(),
+            walk: Walk::default(),
+        }
+    }
+
+    /// Copies the next shard's handles into `walk`, whose last shard's were
+    /// all yielded, or returns `None` past the last shard.
+    pub(super) fn walk_on(&self, walk: &mut Walk) -> Option<()> {
+        if walk.next_shard == self.shards.len() {
+            return None;
+        }
+        self.copy_shard(walk.next_shard, &mut walk.handles);
+        walk.next_shard += 1;
+        Some(())
     }
 
     /// Copies the handles shard `index` publishes to `handles`, under its

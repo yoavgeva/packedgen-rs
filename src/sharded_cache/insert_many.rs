@@ -66,29 +66,36 @@ where
             } else {
                 pinned.insert(self.epochs.pin())
             };
-            let mut advance = false;
-            let mut removed = Removed::new();
-            for (hash, key, value) in chunk.drain(..) {
-                cached += usize::from(self.insert_pinned(
-                    key,
-                    value,
-                    Origin::Write(self.lifetime()),
-                    hash,
-                    self.shard(hash),
-                    pin,
-                    &mut removed,
-                ));
-                // While a backlog is due, a retirement reclaims twice what it
-                // queues, within one reclamation batch: retiring more at
-                // once would leave the backlog for good.
-                if removed.len >= RECLAIM_BATCH / 2 {
-                    advance |= self.retire_removed(&removed, pin);
-                    removed = Removed::new();
-                }
+            cached += self.insert_chunk(&mut chunk, pin);
+        }
+        cached
+    }
+
+    /// Inserts the hashed pairs of `chunk` under `pin`, emptying it, and
+    /// returns how many values were cached.
+    fn insert_chunk(&self, chunk: &mut Vec<(u64, K, V)>, pin: &EpochPin<'_>) -> usize {
+        let mut cached = 0;
+        let mut advance = false;
+        let mut removed = Removed::new();
+        for (hash, key, value) in chunk.drain(..) {
+            cached += usize::from(self.insert_pinned(
+                (key, value),
+                Origin::Write(self.lifetime()),
+                hash,
+                self.shard(hash),
+                pin,
+                &mut removed,
+            ));
+            // While a backlog is due, a retirement reclaims twice what it
+            // queues, within one reclamation batch: retiring more at
+            // once would leave the backlog for good.
+            if removed.len >= RECLAIM_BATCH / 2 {
+                advance |= self.retire_removed(&removed, pin);
+                removed = Removed::new();
             }
-            if self.retire_removed(&removed, pin) || advance {
-                self.epochs.try_advance();
-            }
+        }
+        if self.retire_removed(&removed, pin) || advance {
+            self.epochs.try_advance();
         }
         cached
     }

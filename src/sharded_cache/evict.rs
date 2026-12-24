@@ -82,15 +82,15 @@ where
         now: &mut Option<u64>,
     ) -> Option<(Handle<(K, V)>, RemovalCause)> {
         while writer.probation.len() > writer.filters.probation_target() {
-            let Probationary {
+            let Some(Probationary {
                 record,
                 hash,
                 count,
                 ..
-            } = writer
-                .probation
-                .pop_front()
-                .expect("probation is above its target");
+            }) = writer.probation.pop_front()
+            else {
+                break;
+            };
             let Some(slot) = shard.live_record(record) else {
                 // Removed, or moved to its other bucket, since enrolling.
                 continue;
@@ -182,28 +182,29 @@ where
     ) -> (Handle<(K, V)>, RemovalCause) {
         let (home, alternate) = shard.candidates(hash);
         let slots = [home, alternate].map(|bucket| bucket * SLOTS);
+        let resident = |slot: usize| {
+            let raw = shard.bucket(slot).handles[slot % SLOTS].load(Ordering::Relaxed);
+            debug_assert_ne!(raw, 0, "both candidate buckets are full");
+            // SAFETY: the shard lock keeps this published handle in the table.
+            unsafe { entry(pin, shard.handle(raw)) }
+        };
         // The first pass takes an expired entry. Entries hold at most two
         // access marks, so the next two passes find an unread one unless
-        // readers keep marking; the last then takes the first entry.
-        for pass in 0..4 {
-            for slot in slots.iter().flat_map(|first| *first..*first + SLOTS) {
-                let raw = shard.bucket(slot).handles[slot % SLOTS].load(Ordering::Relaxed);
-                debug_assert_ne!(raw, 0, "both candidate buckets are full");
-                // SAFETY: the shard lock keeps this published handle in the table.
-                let entry = unsafe { entry(pin, shard.handle(raw)) };
-                let expired = self.expired(entry, now);
-                let keep = match pass {
-                    0 => !expired,
-                    1 | 2 => entry.take_accessed(),
-                    _ => false,
-                };
-                if keep {
-                    continue;
-                }
-                let cause = writer.evicted(entry.weight(), expired);
-                return (shard.clear(slot), cause);
-            }
-        }
-        unreachable!("the last pass evicts its first slot")
+        // readers keep marking; the first entry then goes.
+        let mut leaves = |pass: usize, slot: usize| match pass {
+            0 => self.expired(resident(slot), now),
+            _ => !resident(slot).take_accessed(),
+        };
+        let slot = (0..3)
+            .find_map(|pass| {
+                slots
+                    .iter()
+                    .flat_map(|first| *first..*first + SLOTS)
+                    .find(|slot| leaves(pass, *slot))
+            })
+            .unwrap_or(slots[0]);
+        let entry = resident(slot);
+        let cause = writer.evicted(entry.weight(), self.expired(entry, now));
+        (shard.clear(slot), cause)
     }
 }

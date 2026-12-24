@@ -242,8 +242,20 @@ impl LockedShard<'_> {
     }
 
     #[inline]
-    pub(super) fn count_expiration(&mut self) {
+    fn count_expiration(&mut self) {
         increment(&self.counts.expirations);
+    }
+
+    /// Why an entry a write unpublished left: `cause`, unless it had
+    /// expired, which it counts.
+    #[inline]
+    pub(super) fn left_as(&mut self, expired: bool, cause: RemovalCause) -> RemovalCause {
+        if expired {
+            self.count_expiration();
+            RemovalCause::Expired
+        } else {
+            cause
+        }
     }
 
     /// Accounts for an entry that eviction cleared from the table, and says
@@ -280,20 +292,20 @@ impl LockedShard<'_> {
     ) {
         if main {
             self.enter_main(shard, record);
-        } else {
-            if self.probation.len() >= self.filters.probation_record_limit() {
-                // An overflowing record's key joins the main area.
-                if let Some(overflow) = self.probation.pop_front() {
-                    self.enter_main(shard, overflow.record);
-                }
-            }
-            self.probation.push_back(Probationary {
-                hash: ghost_half(hash),
-                record,
-                handle,
-                count,
-            });
+            return;
         }
+        if self.probation.len() >= self.filters.probation_record_limit()
+            && let Some(overflow) = self.probation.pop_front()
+        {
+            // An overflowing record's key joins the main area.
+            self.enter_main(shard, overflow.record);
+        }
+        self.probation.push_back(Probationary {
+            hash: ghost_half(hash),
+            record,
+            handle,
+            count,
+        });
     }
 
     /// Appends a slot record to the main area's queue. Within a sixteenth
