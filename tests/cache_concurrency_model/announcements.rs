@@ -6,7 +6,7 @@ use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use loom::sync::{Arc, Mutex};
 
 use crate::direct_epoch_protocol::{
-    ANNOUNCED, Announced, EPOCHS, EVICTED, EVICTING, announce_afresh, classify_announcement,
+    ANNOUNCED, Announced, EPOCHS, EVICTING, Eviction, announce_afresh, classify_announcement,
     enter_epoch, epoch_slot, eviction_outcome, held_announcers, leave_announcement, leave_epoch,
     plan_epoch_advance, reclaim_at, reuse_announcement,
 };
@@ -40,9 +40,9 @@ struct AnnouncedModel {
 }
 
 impl AnnouncedModel {
-    fn new(word: usize, light_fence: bool, heavy_fence: bool) -> Self {
+    fn new(generation: usize, word: usize, light_fence: bool, heavy_fence: bool) -> Self {
         Self {
-            generation: AtomicUsize::new(0),
+            generation: AtomicUsize::new(generation),
             counters: std::array::from_fn(|_| AtomicUsize::new(0)),
             word: AtomicUsize::new(word),
             evicted: AtomicUsize::new(0),
@@ -138,9 +138,9 @@ impl AnnouncedModel {
                 drop(lock(&self.barrier));
             }
             match eviction_outcome(self.word.load(Ordering::Acquire), epoch_slot(generation)) {
-                None => return,
-                Some(true) => self.evicted.store(EVICTED, Ordering::Relaxed),
-                Some(false) => {}
+                Eviction::Blocked => return,
+                Eviction::Evicted(state) => self.evicted.store(state, Ordering::Relaxed),
+                Eviction::Announced => {}
             }
         }
         assert_eq!(
@@ -169,7 +169,7 @@ impl AnnouncedModel {
 /// slot published must find it alive.
 fn model_announced_reclamation(word: usize, pins: usize, light_fence: bool, heavy_fence: bool) {
     model_bounded(move || {
-        let state = Arc::new(AnnouncedModel::new(word, light_fence, heavy_fence));
+        let state = Arc::new(AnnouncedModel::new(0, word, light_fence, heavy_fence));
         let reader = spawn_on(&state, move |state| {
             for _ in 0..pins {
                 state.read_once();
@@ -207,6 +207,30 @@ fn a_parked_announcement_reused_under_a_light_fence_survives_its_eviction() {
 )]
 fn an_announcement_made_afresh_and_then_reused_protects_both_pins() {
     model_announced_reclamation(0, 2, true, true);
+}
+
+#[test]
+fn an_eviction_never_covers_the_announcement_made_after_it() {
+    // The reader is parked in the epoch before the current one, which the
+    // first advance needs. It announces the current epoch while that advance
+    // evicts it, so the mark can land on the new announcement. Later
+    // advances must not take that for an eviction of the new one.
+    model_bounded(|| {
+        let state = Arc::new(AnnouncedModel::new(1, ANNOUNCED, true, true));
+        let reader = spawn_on(&state, |state| {
+            state.read_once();
+            state.read_once();
+        });
+        state.advance();
+        state.index.swap(ABSENT, Ordering::AcqRel);
+        let tag = state.generation.load(Ordering::SeqCst);
+        state.due.store(reclaim_at(tag), Ordering::Release);
+        for _ in 0..EPOCHS {
+            state.advance();
+        }
+        state.reclaim_if_due();
+        join(reader);
+    });
 }
 
 #[test]

@@ -10,11 +10,13 @@ use std::sync::atomic::{AtomicUsize, Ordering, fence};
 use parking_lot::Mutex;
 
 use crate::direct_epoch_protocol::{
-    EPOCHS, announce_afresh, enter_epoch, leave_announcement, leave_epoch, reuse_announcement,
+    ANNOUNCED_EPOCH, ANNOUNCED_PIN, EPOCHS, announce_afresh, enter_epoch, epoch_slot,
+    leave_announcement, leave_epoch, reuse_announcement,
 };
 use crate::thread_index::thread_index;
 use announcers::{
     ANNOUNCER, ANNOUNCER_PIN, ANNOUNCER_SLOT, ANNOUNCERS, UNCLAIMED, claim_announcer,
+    claim_shared_pinner,
 };
 use fences::{ANNOUNCEABLE, announcements_supported, light_fence};
 
@@ -45,8 +47,9 @@ struct PendingCount(AtomicUsize);
 struct Announcement {
     /// Written only by the slot's thread: `pins << 3 | ANNOUNCED | epoch`.
     word: AtomicUsize,
-    /// `EVICTING` or `EVICTED` once an advance evicts the parked
-    /// announcement; the slot's thread clears it after announcing afresh.
+    /// `EVICTING` or `EVICTED` and an epoch, once an advance evicts the
+    /// parked announcement; the slot's thread clears it after announcing
+    /// afresh.
     evicted: AtomicUsize,
 }
 
@@ -214,6 +217,16 @@ impl Epochs {
         )
     }
 
+    /// Whether another pin of this thread holds its announcement in an epoch
+    /// that has passed. The line names one epoch, so a pin that wants the
+    /// current one must count itself in the shared counters instead: two pins
+    /// that take turns to refresh would else hold the old epoch for good.
+    fn is_held_behind(&self, announcement: &Announcement) -> bool {
+        let word = announcement.word.load(Ordering::Relaxed);
+        let current = epoch_slot(self.generation.load(Ordering::Relaxed));
+        word >= ANNOUNCED_PIN && word & ANNOUNCED_EPOCH != current
+    }
+
     #[inline]
     fn enter(&self, shard: usize) -> usize {
         #[cfg(test)]
@@ -284,11 +297,15 @@ impl EpochPin<'_> {
                 .announcements
                 .get(self.reader ^ ANNOUNCED_READER)
         {
-            ANNOUNCER.set(ANNOUNCER.get() + ANNOUNCER_PIN);
-            self.epoch = self.epochs.announce(announcement);
-        } else {
-            self.epoch = self.epochs.enter(self.reader);
+            if !self.epochs.is_held_behind(announcement) {
+                ANNOUNCER.set(ANNOUNCER.get() + ANNOUNCER_PIN);
+                self.epoch = self.epochs.announce(announcement);
+                return;
+            }
+            claim_shared_pinner();
+            self.reader = thread_index() & (READER_SHARDS - 1);
         }
+        self.epoch = self.epochs.enter(self.reader);
     }
 
     /// Unpins, as dropping the pin does. Writes end with it: their drop of

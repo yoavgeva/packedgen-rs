@@ -6,7 +6,7 @@ use super::announcers::{ANNOUNCERS_HELD, shared_pinners};
 use super::fences::{ANNOUNCEABLE, heavy_fence};
 use super::{Epochs, READER_SHARDS};
 use crate::direct_epoch_protocol::{
-    Announced, EVICTED, EVICTING, classify_announcement, epoch_slot, eviction_outcome,
+    Announced, EVICTING, Eviction, classify_announcement, epoch_slot, eviction_outcome,
     held_announcers, plan_epoch_advance,
 };
 use crate::thread_index::assigned_thread_shards;
@@ -144,9 +144,11 @@ impl Epochs {
             let announcement = &self.announcements[slot];
             match eviction_outcome(announcement.word.load(Ordering::Acquire), current) {
                 // A pin marked it active before the barrier.
-                None => return false,
-                Some(true) => announcement.evicted.store(EVICTED, Ordering::Relaxed),
-                Some(false) => {}
+                Eviction::Blocked => return false,
+                Eviction::Evicted(state) => {
+                    announcement.evicted.store(state, Ordering::Relaxed);
+                }
+                Eviction::Announced => {}
             }
         }
         true

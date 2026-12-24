@@ -141,3 +141,20 @@ fn a_pin_blocks_the_second_advance_past_its_epoch() {
     assert!(epochs.try_advance());
     assert!(epochs.try_advance());
 }
+
+#[test]
+fn two_pins_of_a_thread_that_both_refresh_let_the_epoch_advance() {
+    // Both announce on one line, which names one epoch, so neither left it
+    // while the other was held.
+    let epochs = Epochs::new();
+    let mut pins = [epochs.pin(), epochs.pin()];
+    for round in 0..3 * EPOCHS {
+        assert!(
+            epochs.try_advance(),
+            "pins that refresh held round {round} back"
+        );
+        for pin in &mut pins {
+            pin.refresh();
+        }
+    }
+}
