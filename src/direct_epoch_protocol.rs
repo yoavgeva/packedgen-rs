@@ -1,8 +1,11 @@
-//! Shared direct-cache epoch state machine.
+//! The epoch state machine that every reclamation decision goes through.
 //!
-//! Production instantiates these functions with standard atomics. The Loom
-//! integration test includes this exact source and instantiates it with Loom
-//! atomics, preventing the modeled epoch transitions from drifting.
+//! The arena instantiates these functions with standard atomics. The Loom
+//! models in `tests/cache_concurrency_model.rs` include this exact source and
+//! instantiate it with Loom atomics, so the modeled transitions cannot drift
+//! from the shipped ones. The models use every item here, so none needs a
+//! lint exception; one that only the arena needs belongs in the arena. The
+//! unpublished research crate includes the source too, for its own cache.
 
 pub(crate) const EPOCHS: usize = 3;
 const EPOCH_SLOT_MASK: usize = 3;
@@ -25,7 +28,8 @@ pub(crate) const fn next_epoch_token(token: usize) -> Option<usize> {
     match epoch_slot(token) {
         0 | 1 => token.checked_add(1),
         2 => token.checked_add(2),
-        _ => unreachable!(),
+        // No token names a fourth slot, so none follows it.
+        _ => None,
     }
 }
 
@@ -41,7 +45,6 @@ pub(crate) const AGING_ADVANCES: usize = 3;
 /// step over exactly one skipped token and add one more than their count.
 /// Every write computes this, which a loop over the advances made a
 /// three-step chain of branches.
-#[allow(dead_code, reason = "each including crate uses a different subset")]
 #[inline]
 pub(crate) fn reclaim_at(tag: usize) -> usize {
     const _: () = assert!(AGING_ADVANCES == EPOCHS);
@@ -52,7 +55,6 @@ pub(crate) fn reclaim_at(tag: usize) -> usize {
 /// mask. A thread that exits gives its slot back with a release, and the
 /// advance then skips its announcement, so only this load can order the
 /// pins the thread made before it exited ahead of a reclamation.
-#[allow(dead_code, reason = "each including crate uses a different subset")]
 #[inline]
 pub(crate) fn held_announcers<Load>(load: Load) -> u64
 where
@@ -105,8 +107,7 @@ where
     let next_epoch = epoch_slot(next_generation);
     let previous_epoch = match current_epoch {
         0 => EPOCHS - 1,
-        1 | 2 => current_epoch - 1,
-        _ => unreachable!(),
+        later => later - 1,
     };
     // A just-completed rotation most often leaves readers in the immediately
     // previous epoch. Check it first so contended maintenance fails fast.
@@ -122,18 +123,13 @@ where
 /// An announcement word, written only by its thread: `pins << 3 |
 /// ANNOUNCED | epoch`. A thread that leaves its last pin keeps the epoch
 /// announced, parked, so its next pin can reuse it with a light fence.
-#[allow(dead_code, reason = "each including crate uses a different subset")]
 pub(crate) const ANNOUNCED_EPOCH: usize = 0b11;
-#[allow(dead_code, reason = "each including crate uses a different subset")]
 pub(crate) const ANNOUNCED: usize = 1 << 2;
-#[allow(dead_code, reason = "each including crate uses a different subset")]
 pub(crate) const ANNOUNCED_PIN: usize = 1 << 3;
 /// An announcement's eviction state: an advance set it before its heavy
 /// fence...
-#[allow(dead_code, reason = "each including crate uses a different subset")]
 pub(crate) const EVICTING: usize = 1;
 /// ...and found the announcement parked after it.
-#[allow(dead_code, reason = "each including crate uses a different subset")]
 pub(crate) const EVICTED: usize = 2;
 
 /// Pins through an announcement whose word is `word`: under an outer pin, or
@@ -141,7 +137,6 @@ pub(crate) const EVICTED: usize = 2;
 /// fence, and keeps the epoch only if no advance evicted it and the
 /// generation still names it. Returns `None` when the caller must announce
 /// afresh; the stored word then counts this pin.
-#[allow(dead_code, reason = "each including crate uses a different subset")]
 #[inline]
 pub(crate) fn reuse_announcement<StoreWord, LightFence, LoadEvicted, LoadGeneration>(
     word: usize,
@@ -174,7 +169,6 @@ where
 /// moved. Then clears any eviction, as the announcement is fresh. The store
 /// must release: an advance that reads the new epoch counts the thread out
 /// of its old one.
-#[allow(dead_code, reason = "each including crate uses a different subset")]
 pub(crate) fn announce_afresh<LoadGeneration, StoreWord, Fence, LoadEvicted, ClearEvicted>(
     mut load_generation: LoadGeneration,
     mut store_word: StoreWord,
@@ -204,7 +198,6 @@ where
 }
 
 /// The word once a pin leaves `word`: the last pin leaves it parked.
-#[allow(dead_code, reason = "each including crate uses a different subset")]
 #[inline]
 pub(crate) fn leave_announcement(word: usize) -> usize {
     assert!(word >= ANNOUNCED_PIN, "direct reader guard left twice");
@@ -212,7 +205,6 @@ pub(crate) fn leave_announcement(word: usize) -> usize {
 }
 
 /// How an advance that needs `epoch` quiescent treats an announcement.
-#[allow(dead_code, reason = "each including crate uses a different subset")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Announced {
     /// Not in `epoch`, or parked and already evicted.
@@ -223,7 +215,6 @@ pub(crate) enum Announced {
     Evict,
 }
 
-#[allow(dead_code, reason = "each including crate uses a different subset")]
 pub(crate) fn classify_announcement<LoadEvicted>(
     word: usize,
     load_evicted: LoadEvicted,
@@ -248,7 +239,6 @@ where
 /// a retiring epoch, so the advance must wait; else whether the
 /// announcement is parked and now evicted. A pin in the current epoch
 /// announced afresh and needs no eviction.
-#[allow(dead_code, reason = "each including crate uses a different subset")]
 pub(crate) fn eviction_outcome(word: usize, current: usize) -> Option<bool> {
     if word < ANNOUNCED_PIN {
         Some(true)

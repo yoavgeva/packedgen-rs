@@ -5,8 +5,6 @@
 //! Keep a single test in this binary: other tests' threads would claim
 //! reader shards, and pacing follows the shards in use.
 
-#![allow(missing_docs)]
-
 use std::sync::Arc;
 
 use packedgen::ShardedCacheBuilder;
