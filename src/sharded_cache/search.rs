@@ -96,8 +96,12 @@ impl<T> ShardView<'_, T> {
         hash: u64,
         matches: impl FnMut(Handle<T>) -> bool,
     ) -> Option<(usize, Handle<T>)> {
-        // A search that decodes overflow handles never gives up on one.
-        self.search::<true>(hash, matches).unwrap_or_default()
+        let found = self.search::<true>(hash, matches);
+        debug_assert!(
+            found.is_ok(),
+            "a search that decodes overflow handles never gives up on one"
+        );
+        found.unwrap_or_default()
     }
 
     /// As [`Self::find`], but gives up on reaching an overflow handle with
