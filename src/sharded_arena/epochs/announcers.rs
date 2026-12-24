@@ -51,7 +51,7 @@ impl Drop for AnnouncerRelease {
 
 /// Sets this thread's bit in `SHARED_PINNERS`, sequentially consistently,
 /// before its first pin through the shared counters.
-fn claim_shared_pinner() {
+pub(super) fn claim_shared_pinner() {
     SHARED_PINNERS.fetch_or(1 << (thread_index() & 63), Ordering::SeqCst);
 }
 

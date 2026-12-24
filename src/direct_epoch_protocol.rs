@@ -129,8 +129,10 @@ pub(crate) const ANNOUNCED_PIN: usize = 1 << 3;
 /// An announcement's eviction state: an advance set it before its heavy
 /// fence...
 pub(crate) const EVICTING: usize = 1;
-/// ...and found the announcement parked after it.
-pub(crate) const EVICTED: usize = 2;
+/// ...and found the announcement parked after it, in the epoch that the low
+/// bits hold. The thread may announce afresh, in a later epoch, before this
+/// is stored, so it says nothing about an announcement of another epoch.
+const EVICTED: usize = 1 << 2;
 
 /// Pins through an announcement whose word is `word`: under an outer pin, or
 /// by reusing a parked epoch. Reuse stores the word active, issues the light
@@ -207,7 +209,7 @@ pub(crate) fn leave_announcement(word: usize) -> usize {
 /// How an advance that needs `epoch` quiescent treats an announcement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Announced {
-    /// Not in `epoch`, or parked and already evicted.
+    /// Not in `epoch`, or parked there and already evicted.
     Clear,
     /// A pin holds it in `epoch`.
     Blocks,
@@ -227,24 +229,37 @@ where
         Announced::Clear
     } else if word >= ANNOUNCED_PIN {
         Announced::Blocks
-    } else if load_evicted() == EVICTED {
+    } else if load_evicted() == EVICTED | epoch {
         Announced::Clear
     } else {
         Announced::Evict
     }
 }
 
+/// What an advance finds after the heavy fence of an eviction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Eviction {
+    /// A pin holds an epoch that the advance needs quiescent.
+    Blocked,
+    /// The thread announced the current epoch: there is nothing to evict.
+    Announced,
+    /// The announcement is parked and now evicted. Holds the state to store.
+    Evicted(usize),
+}
+
 /// An eviction's outcome from the word read after the heavy fence, for an
-/// advance from a generation whose epoch is `current`: `None` if a pin holds
-/// a retiring epoch, so the advance must wait; else whether the
-/// announcement is parked and now evicted. A pin in the current epoch
-/// announced afresh and needs no eviction.
-pub(crate) fn eviction_outcome(word: usize, current: usize) -> Option<bool> {
-    if word < ANNOUNCED_PIN {
-        Some(true)
-    } else if word & ANNOUNCED_EPOCH == current {
-        Some(false)
+/// advance from a generation whose epoch is `current`.
+///
+/// A word parked in the current epoch is a new announcement, whose thread
+/// cleared the eviction. Marking it evicted would let the next advance pass
+/// it without a heavy fence, and miss a pin that reuses it.
+pub(crate) fn eviction_outcome(word: usize, current: usize) -> Eviction {
+    let epoch = word & ANNOUNCED_EPOCH;
+    if epoch == current {
+        Eviction::Announced
+    } else if word >= ANNOUNCED_PIN {
+        Eviction::Blocked
     } else {
-        None
+        Eviction::Evicted(EVICTED | epoch)
     }
 }
