@@ -71,6 +71,10 @@ where
     /// between. Returns whether it removed a value. An expired entry is
     /// removed without being offered, as [`Self::remove`] removes it.
     ///
+    /// Whatever it finds, it supersedes a load of `key` in progress, whose
+    /// value it could not offer: a value read before an invalidation is not
+    /// cached after it.
+    ///
     /// `remove` runs under the shard lock: it must not write to the cache.
     #[allow(
         unsafe_code,
@@ -86,6 +90,9 @@ where
         let pin = self.epochs.pin();
         let mut removed = Removed::new();
         let mut writer = shard.lock();
+        if writer.loads() != 0 {
+            self.supersede_loads(hash, key);
+        }
         let found = shard.find(hash, |handle| {
             // SAFETY: published in this table while `pin` is held.
             unsafe { entry(&pin, handle) }.value().0.borrow() == key
@@ -109,7 +116,9 @@ where
     }
 
     /// Keeps only the entries for which `keep` returns true, and removes
-    /// expired entries without offering them.
+    /// expired entries without offering them. Supersedes every load in
+    /// progress when it reaches the load's shard, as it can't offer a value
+    /// still loading.
     ///
     /// Each shard's entries are copied under its lock and offered after it
     /// is released, so `keep` may use the cache, writes included. An entry
@@ -125,7 +134,13 @@ where
         let mut doomed = Vec::new();
         for index in 0..self.shards.len() {
             let pin = self.epochs.pin();
-            self.copy_shard(index, &mut handles);
+            let shard = self.view(index);
+            let writer = shard.lock();
+            if writer.loads() != 0 {
+                self.unlist_loads(index, |_| true);
+            }
+            shard.copy_handles(&mut handles);
+            drop(writer);
             let mut now = None;
             doomed.extend(handles.drain(..).filter_map(|raw| {
                 // SAFETY: copied from the table, under its shard's lock,

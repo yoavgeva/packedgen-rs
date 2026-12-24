@@ -55,9 +55,8 @@ where
 
     /// Inserts `value` for the key, as [`ShardedCache::insert`] would, and
     /// hands it to the callers waiting. Returns whether it was cached: not
-    /// if a write to the key since the guard was handed out (an insert, a
-    /// removal, a clear, or a drain) superseded the load, as for
-    /// [`ShardedCache::get_or_try_insert_with`].
+    /// if a write to the key since the guard was handed out superseded the
+    /// load; [`ShardedCache::get_or_try_insert_with`] lists those writes.
     ///
     /// # Panics
     ///

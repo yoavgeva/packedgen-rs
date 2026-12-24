@@ -8,6 +8,7 @@ use crate::sharded_arena::EpochPin;
 use super::ShardedCache;
 use super::entry::{Handle, entry};
 use super::listener::RemovalListener;
+use super::shard::ShardView;
 use super::weighter::Weighter;
 
 /// How far an iteration came: the handles it copied from the shard it is in
@@ -59,6 +60,20 @@ where
     }
 }
 
+impl<T> ShardView<'_, T> {
+    /// Copies the handles the shard publishes to `handles`. Requires the
+    /// shard lock.
+    pub(super) fn copy_handles(&self, handles: &mut Vec<u32>) {
+        handles.extend(
+            self.buckets
+                .iter()
+                .flat_map(|bucket| &bucket.handles)
+                .map(|handle| handle.load(Ordering::Relaxed))
+                .filter(|raw| *raw != 0),
+        );
+    }
+}
+
 impl<K, V, W, S, L> ShardedCache<K, V, W, S, L>
 where
     K: Hash + Eq,
@@ -100,17 +115,10 @@ where
     /// Copies the handles shard `index` publishes to `handles`, under its
     /// lock. Copied while a pin is held, each names an entry readable for
     /// that pin's life.
-    pub(super) fn copy_shard(&self, index: usize, handles: &mut Vec<u32>) {
+    fn copy_shard(&self, index: usize, handles: &mut Vec<u32>) {
         let shard = self.view(index);
         let _writer = shard.lock();
-        handles.extend(
-            shard
-                .buckets
-                .iter()
-                .flat_map(|bucket| &bucket.handles)
-                .map(|handle| handle.load(Ordering::Relaxed))
-                .filter(|raw| *raw != 0),
-        );
+        shard.copy_handles(handles);
     }
 
     /// The handle `raw`, published in this cache's table.

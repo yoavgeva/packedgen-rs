@@ -187,3 +187,57 @@ fn superseded_loads_give_back_their_slots_and_drop_their_values() {
     cache.maintain();
     assert_eq!(LIVE.load(Ordering::Relaxed), 0);
 }
+
+/// The guard a caller that misses `key` is handed.
+fn miss(
+    cache: &ShardedCache<u64, u64>,
+    key: u64,
+) -> Result<PlaceholderGuard<'_, u64, u64>, &'static str> {
+    match cache.get_value_or_guard(&key, None) {
+        GuardResult::Guard(guard) => Ok(guard),
+        _ => Err("a missing key hands its caller the guard"),
+    }
+}
+
+#[test]
+fn remove_if_supersedes_the_load_of_its_key() -> TestResult {
+    let cache = ShardedCache::<u64, u64>::new(100);
+    let stale = miss(&cache, 1)?;
+    assert!(!cache.remove_if(&1, |_| true), "nothing cached to remove");
+    assert!(!stale.insert(10), "a load the removal superseded");
+    assert_eq!(cache.get(&1), None);
+
+    // An expired value is as good as none.
+    cache.insert_with_ttl(2, 20, HOUR);
+    cache.advance_clock(HOUR + MINUTE);
+    let stale = miss(&cache, 2)?;
+    assert!(!cache.remove_if(&2, |_| true));
+    assert!(!stale.insert(21), "a load the removal superseded");
+    assert_eq!(cache.get(&2), None);
+
+    // Only that key's.
+    let other = miss(&cache, 3)?;
+    assert!(!cache.remove_if(&4, |_| true));
+    assert!(other.insert(30));
+    assert!(cache.flights.iter().all(|lane| lane.0.lock().is_empty()));
+    Ok(())
+}
+
+#[test]
+fn retain_supersedes_every_load() -> TestResult {
+    // It may be invalidating a key whose old value is still loading, which
+    // its predicate never sees.
+    let cache = ShardedCacheBuilder::new(100).shards(4).build();
+    let loads = (0..20_u64)
+        .map(|key| miss(&cache, key))
+        .collect::<Result<Vec<_>, _>>()?;
+    cache.insert(100, 100);
+    cache.retain(|_, _| true);
+    for (key, load) in (0..).zip(loads) {
+        assert!(!load.insert(key), "key {key} loaded before the retain");
+    }
+    assert_eq!(cache.len(), 1);
+    assert!(miss(&cache, 1)?.insert(1), "a load after the retain");
+    assert!(cache.flights.iter().all(|lane| lane.0.lock().is_empty()));
+    Ok(())
+}

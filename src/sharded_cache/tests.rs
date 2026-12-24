@@ -60,8 +60,8 @@ use super::sketch::{
 };
 use super::writer::{MAIN_CLEANUP_CHUNK, REMEMBERED_ADMISSION, ghost_half};
 use super::{
-    GuardResult, RemovalCause, RemovalListener, ShardedCache, ShardedCacheBuilder, UnitWeighter,
-    Weighter,
+    GuardResult, PlaceholderGuard, RemovalCause, RemovalListener, ShardedCache,
+    ShardedCacheBuilder, UnitWeighter, Weighter,
 };
 
 /// What a test that can fail to set up returns.
