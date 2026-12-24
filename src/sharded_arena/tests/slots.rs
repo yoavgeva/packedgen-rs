@@ -92,6 +92,10 @@ fn overflow_chunks_are_freed_once_their_slots_return() {
     assert!(overflow.iter().all(|&slot| !store.in_region(slot)));
     assert!(store.overflow_chunks() > 0);
     assert!(store.names_chunk(0));
+    // Ids no chunk has reached: in a directory block never allocated, and
+    // past the directory's end.
+    assert!(!store.names_chunk(4_096), "no chunk has this id yet");
+    assert!(!store.names_chunk(usize::MAX), "no chunk can have this id");
     store.give(&overflow[..500]);
     assert!(
         store.overflow_chunks() > 0,

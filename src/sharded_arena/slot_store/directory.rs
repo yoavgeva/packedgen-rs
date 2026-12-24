@@ -48,11 +48,10 @@ impl Directory {
     /// `None` if no live chunk has the id, which no such handle names.
     #[inline]
     pub(super) fn get(&self, id: usize) -> Option<NonNull<u8>> {
-        let block = self.blocks.get()?[id / DIRECTORY_BLOCK].load(Ordering::Acquire);
-        // SAFETY: as in `set`; the block was published before the chunk's
-        // handles.
+        let block = self.blocks.get()?.get(id / DIRECTORY_BLOCK)?;
+        // SAFETY: as in `set`; null until an id reaches the block.
         #[allow(unsafe_code, reason = "reads a block the directory owns")]
-        let block = unsafe { &*block };
+        let block = unsafe { block.load(Ordering::Acquire).as_ref() }?;
         NonNull::new(block.0[id % DIRECTORY_BLOCK].load(Ordering::Acquire))
     }
 }

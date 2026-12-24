@@ -64,11 +64,12 @@ impl<T> SlotDecoder<'_, T> {
         // handing out any slot, and its depot outlives `'store`.
         let directory = unsafe { &*self.handle_base.cast::<*const Directory>().read() };
         let index = (handle & !OVERFLOW_HANDLE) as usize;
-        let Some(chunk) = directory.get(index / OVERFLOW_CHUNK_SLOTS) else {
-            broken_handle()
-        };
         let offset = index % OVERFLOW_CHUNK_SLOTS * size_of::<Slot<T>>();
-        chunk.map_addr(|start| start.saturating_add(offset)).cast()
+        let slot = directory
+            .get(index / OVERFLOW_CHUNK_SLOTS)
+            .and_then(|chunk| NonNull::new(chunk.as_ptr().wrapping_add(offset)));
+        let Some(slot) = slot else { broken_handle() };
+        slot.cast()
     }
 }
 
