@@ -179,6 +179,21 @@ fn a_remembered_key_enters_the_main_area_counted_three_times_or_as_often_as_its_
 }
 
 #[test]
+fn clearing_forgets_how_often_the_evicted_keys_were_counted() {
+    // Clearing empties the sketch, so an average of its old counts would
+    // hold the new keys to a bar none of them can reach.
+    let clear: fn(&ShardedCache<u64, u64>) = ShardedCache::clear;
+    let drain: fn(&ShardedCache<u64, u64>) = |cache| cache.drain().for_each(drop);
+    for empty in [clear, drain] {
+        let cache = ShardedCacheBuilder::new(256).shards(1).build::<u64, u64>();
+        cache.insert(1, 1);
+        cache.shards[0].lock().victim_counts = 8 * 16;
+        empty(&cache);
+        assert!(cache.shards[0].lock().admits_remembered(1));
+    }
+}
+
+#[test]
 fn an_insert_evicting_from_probation_places_its_key_once_and_looks_up_no_count() {
     // It counts its own key in, and the evicted key's count arrived
     // with it. One placement gives both the sketch line it prefetches

@@ -100,6 +100,8 @@ where
         writer.probation.clear();
         writer.main.clear();
         writer.filters.clear();
+        // Both were taken in the sketch cleared below.
+        writer.victim_counts = 0;
         writer.pending = PendingCounts::default();
         shard.state.sketch.clear();
     }
