@@ -15,9 +15,13 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
+use crate::sharded_arena::MAX_WEIGHT;
+
+use super::bucket::{OVERFLOW_MAX, SLOTS, overflow, tag};
+use super::entry::entry;
+use super::probes::{RELOCATIONS, WINDOW_EVICTIONS};
 use super::{
-    GuardResult, MAX_WEIGHT, OVERFLOW_MAX, RELOCATIONS, RemovalCause, RemovalListener, SLOTS,
-    ShardedCache, ShardedCacheBuilder, WINDOW_EVICTIONS, Weighter, entry, overflow, tag,
+    GuardResult, RemovalCause, RemovalListener, ShardedCache, ShardedCacheBuilder, Weighter,
 };
 
 /// Deadlines in the model are an hour from a write or a read.
