@@ -4,6 +4,8 @@
 mod bucket;
 mod entry;
 mod ghost;
+mod queues;
 mod ring;
+mod space;
 mod table;
 mod words;

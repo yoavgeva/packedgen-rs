@@ -3,9 +3,13 @@
 //!
 //! Only a writer that holds the shard's lock changes a bucket, apart from the
 //! marks, which readers set. The version is odd while an entry of the bucket
-//! changes in place, and grows by two whenever an entry leaves the bucket or
-//! enters it. A reader that sees the same even version before and after its
-//! copy has copied an entry that was there, unchanged, the whole time.
+//! changes in place, and grows whenever one leaves the bucket. A reader that
+//! sees the same even version before and after its copy has copied an entry
+//! that was there, unchanged, the whole time.
+//!
+//! The version's high part counts arrivals: keys of this home that entered the
+//! cache, or that a writer removed or tried to. A reader that found a key
+//! absent, and later the same count, knows that the key was absent all along.
 
 use std::array;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -27,6 +31,11 @@ const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
 const MORE_TAGS: u32 = 0xffff;
 const DISPLACED_SHIFT: usize = 16;
 const OVERFLOW_ONE: u32 = 1 << 26;
+
+/// The arrivals start at this bit of the version. The bits below count the
+/// other changes, and spill into the arrivals once in half a million, which
+/// can only make an absence look outdated.
+const ARRIVALS_SHIFT: u32 = 20;
 
 /// A slot's marks: none, one (`0b01`), or two (`0b10` or `0b11`).
 const MARKS: u32 = 0b11;
@@ -123,10 +132,21 @@ impl Bucket {
         result
     }
 
-    /// Makes readers of this bucket start over, and outdates its vacancies.
-    pub(crate) fn turn(&self) {
-        self.version
-            .store(self.version.load(Relaxed).wrapping_add(2), Release);
+    /// Counts an arrival. This outdates every absence seen before.
+    pub(crate) fn arrive(&self) {
+        self.advance(1 << ARRIVALS_SHIFT);
+    }
+
+    /// Makes readers of this bucket start over.
+    fn advance(&self, by: u64) {
+        let version = self.version.load(Relaxed);
+        self.version.store(version.wrapping_add(by), Release);
+    }
+
+    /// The arrivals that a version counts.
+    #[inline]
+    pub(crate) const fn arrivals(version: u64) -> u64 {
+        version >> ARRIVALS_SHIFT
     }
 
     /// The slots that may hold `tag`.
@@ -199,7 +219,7 @@ impl Bucket {
             .fetch_and(!(1 << slot.wrapping_add(DISPLACED_SHIFT)), Relaxed);
         self.set_place(slot, usize::MAX);
         self.clear_marks(slot);
-        self.turn();
+        self.advance(2);
         displaced
     }
 

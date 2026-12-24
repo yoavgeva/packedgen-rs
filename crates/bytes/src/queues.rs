@@ -7,24 +7,23 @@
 //! at once. Main is a clock: an entry read since the hand last passed re-enters
 //! at the tail.
 
-use std::hash::{BuildHasher, Hasher};
+use std::hash::BuildHasher;
 use std::sync::atomic::Ordering::Release;
 
-use crate::entry::Entry;
+use crate::batch::{Budget, Need, Victim, victims};
+use crate::entry::KeyPart;
 use crate::ghost::Ghost;
 use crate::ring::Ring;
+use crate::space::Space;
 use crate::sync::fence;
 use crate::table::{Slot, Table};
 
 /// The reads that move an entry from probation to main.
 const PROMOTION: u32 = 2;
-/// Entries evicted together, so that the loads of their buckets overlap.
-const BATCH: usize = 8;
-/// A batch ends early once it holds one word in this many of its ring.
-const BATCH_SHARE: usize = 64;
-/// Entries that main's hand may pass over for one write. It then evicts the
-/// next ones even if they were read, which bounds the work.
-const MAX_PASSED: usize = 64;
+/// Batches that one write evicts to stay under the most entries. Words that
+/// removed entries left can fill all of them. The write then goes on anyway:
+/// the table has room for some more entries, and the next writes catch up.
+const MAX_BATCHES: usize = 16;
 
 /// What a shard counted since it was built.
 #[derive(Clone, Copy, Debug, Default)]
@@ -43,24 +42,15 @@ pub(crate) struct Queues {
     /// Whether main has never been full: until then, entries skip probation.
     filling: bool,
     counts: Counts,
-    key: Vec<u8>,
+    /// Where the keys of leaving entries are hashed.
+    part: KeyPart,
 }
 
-/// What every write works on.
-pub(crate) struct Space<'a, S> {
-    pub(crate) table: Table<'a>,
-    pub(crate) hasher: &'a S,
-    /// The caller's time. Entries whose deadline it reached go first.
-    pub(crate) now: u64,
-}
-
-/// An entry at the head of a ring.
+/// What the policy knows of an entry, for the one that replaces it.
 #[derive(Clone, Copy, Default)]
-struct Victim {
-    place: usize,
-    words: usize,
-    /// The hash of its key, or `None` if it already left the table.
-    hash: Option<u64>,
+pub(crate) struct Standing {
+    in_main: bool,
+    marks: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,22 +61,17 @@ enum Lane {
 
 impl Queues {
     /// Queues over a region of `words` words, `probation` of them for the
-    /// probation ring, that remember up to `remembered` evicted keys.
-    pub(crate) fn new(
-        words: usize,
-        probation: usize,
-        max_entries: usize,
-        remembered: usize,
-    ) -> Self {
+    /// probation ring.
+    pub(crate) fn new(words: usize, probation: usize, max_entries: usize, ghost: Ghost) -> Self {
         Self {
             probation: Ring::new(0, probation),
             main: Ring::new(probation, words),
-            ghost: Ghost::new(remembered),
+            ghost,
             entries: 0,
             max_entries: max_entries.max(1),
             filling: true,
             counts: Counts::default(),
-            key: Vec::new(),
+            part: [0; size_of::<KeyPart>()],
         }
     }
 
@@ -96,6 +81,12 @@ impl Queues {
 
     pub(crate) fn live_words(&self) -> usize {
         self.probation.live().saturating_add(self.main.live())
+    }
+
+    /// The entries in both rings, removed ones included.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.probation.entries() + self.main.entries()
     }
 
     pub(crate) fn counts(&self) -> Counts {
@@ -124,33 +115,44 @@ impl Queues {
 
     /// Lists a written entry in the table, evicting another if both of its
     /// buckets are full.
-    pub(crate) fn enter(&mut self, table: &Table<'_>, hash: u64, place: usize) {
-        while table.enter(hash, place).is_none() {
+    pub(crate) fn enter(&mut self, table: &Table<'_>, hash: u64, place: usize, was: Standing) {
+        let slot = loop {
+            if let Some(slot) = table.enter(hash, place) {
+                break slot;
+            }
             let Some(slot) = table.crowded(hash) else {
                 return;
             };
             self.counts.evictions = self.counts.evictions.wrapping_add(1);
             self.discard(table, slot);
+        };
+        if was.marks != 0 {
+            table.set_marks(slot, was.marks);
         }
         self.entries = self.entries.wrapping_add(1);
     }
 
     /// Takes an entry out of the table. Its words stay in their ring until
     /// the head reaches them.
-    pub(crate) fn discard(&mut self, table: &Table<'_>, slot: Slot) {
+    pub(crate) fn discard(&mut self, table: &Table<'_>, slot: Slot) -> Standing {
         let Some((place, entry)) = table.entry(slot) else {
-            return;
+            return Standing::default();
+        };
+        let was = Standing {
+            in_main: self.main.covers(place),
+            marks: table.marks(slot),
         };
         table.leave(slot);
         fence(Release);
         entry.mark_dead();
-        let ring = if self.probation.covers(place) {
-            &mut self.probation
+        let lane = if was.in_main {
+            Lane::Main
         } else {
-            &mut self.main
+            Lane::Probation
         };
-        ring.died(entry.words());
+        self.ring(lane).died(entry.words());
         self.entries = self.entries.saturating_sub(1);
+        was
     }
 
     fn ring(&mut self, lane: Lane) -> &mut Ring {
@@ -166,8 +168,13 @@ impl Queues {
         space: &Space<'_, impl BuildHasher>,
         hash: u64,
         words: usize,
+        was: Standing,
     ) -> Option<usize> {
-        while self.entries >= self.max_entries {
+        let mut budget = Budget::new(words);
+        for _ in 0..MAX_BATCHES {
+            if self.entries < self.max_entries {
+                break;
+            }
             self.filling = false;
             // As with room: probation gives way while it holds its share.
             let probation = self.probation.entries().saturating_mul(10) >= self.entries;
@@ -176,16 +183,15 @@ impl Queues {
             } else {
                 Lane::Main
             };
-            self.evict(space, lane, &mut 0);
+            self.evict(space, lane, Need::Slot, &mut budget);
         }
         self.filling &= self.main.fits(words);
-        let lane =
-            if self.filling || words > self.probation.capacity() >> 2 || self.ghost.recall(hash) {
-                Lane::Main
-            } else {
-                Lane::Probation
-            };
-        self.make_room(space, lane, words, &mut 0);
+        let to_main = self.filling
+            || was.in_main
+            || words > self.probation.capacity() >> 2
+            || self.ghost.recall(hash);
+        let lane = if to_main { Lane::Main } else { Lane::Probation };
+        self.make_room(space, lane, words, &mut budget);
         self.ring(lane).push(words)
     }
 
@@ -194,10 +200,17 @@ impl Queues {
         space: &Space<'_, impl BuildHasher>,
         lane: Lane,
         words: usize,
-        passed: &mut usize,
+        budget: &mut Budget,
     ) {
-        while !self.ring(lane).fits(words) {
-            self.evict(space, lane, passed);
+        while !self.has(lane, Need::Words(words)) {
+            self.evict(space, lane, Need::Words(words), budget);
+        }
+    }
+
+    fn has(&mut self, lane: Lane, need: Need) -> bool {
+        match need {
+            Need::Slot => self.entries < self.max_entries,
+            Need::Words(words) => self.ring(lane).fits(words),
         }
     }
 
@@ -211,9 +224,22 @@ impl Queues {
 
     /// Passes the head of a ring over a batch of entries: each leaves the
     /// cache, or moves to main's tail.
-    fn evict(&mut self, space: &Space<'_, impl BuildHasher>, lane: Lane, passed: &mut usize) {
-        let victims = self.victims(space, lane);
-        for victim in victims.iter().take_while(|victim| victim.words != 0) {
+    fn evict(
+        &mut self,
+        space: &Space<'_, impl BuildHasher>,
+        lane: Lane,
+        need: Need,
+        budget: &mut Budget,
+    ) {
+        // Decided for the whole batch: the first entry to leave makes room
+        // for one, which must not let the others in unread.
+        let sparse = self.main_is_sparse();
+        let ring = *self.ring(lane);
+        for victim in victims(space, ring, &mut self.part) {
+            // Entries that were read go only as far as they must.
+            if budget.is_spent() && self.has(lane, need) {
+                return;
+            }
             let slot = victim
                 .hash
                 .and_then(|hash| space.table.find_place(hash, victim.place));
@@ -221,31 +247,21 @@ impl Queues {
                 self.ring(lane).pop(victim.words, true);
                 continue;
             };
-            if !self.stays(space, lane, slot, *passed) {
-                self.expel(space, lane, slot, victim);
+            let stays = !budget.is_spent()
+                && !is_expired(&space.table, slot, space.now)
+                && (was_read(&space.table, lane, slot) || sparse);
+            if !stays {
+                self.expel(space, lane, slot, &victim);
                 continue;
             }
-            *passed = passed.wrapping_add(1);
+            budget.spend(victim.words);
             if lane == Lane::Probation {
                 // Main's evictions don't touch probation, nor this slot.
-                self.make_room(space, Lane::Main, victim.words, passed);
+                self.make_room(space, Lane::Main, victim.words, budget);
                 space.table.clear_marks(slot);
             }
-            self.move_to_main(&space.table, lane, slot, victim);
+            self.move_to_main(&space.table, lane, slot, &victim);
         }
-    }
-
-    /// Whether the entry at the head of a ring stays in the cache.
-    fn stays<S>(&self, space: &Space<'_, S>, lane: Lane, slot: Slot, passed: usize) -> bool {
-        let table = &space.table;
-        if passed >= MAX_PASSED || is_expired(table, slot, space.now) {
-            return false;
-        }
-        let read = match lane {
-            Lane::Probation => table.marks(slot) >= PROMOTION,
-            Lane::Main => table.unmark(slot),
-        };
-        read || self.main_is_sparse()
     }
 
     /// Takes the entry at the head of a ring out of the cache.
@@ -283,49 +299,15 @@ impl Queues {
             table.set_place(slot, to);
         });
     }
-
-    /// The entries at the head of a ring, with the hashes of their keys. Their
-    /// buckets are loaded on the way, so that those loads overlap.
-    fn victims(&mut self, space: &Space<'_, impl BuildHasher>, lane: Lane) -> [Victim; BATCH] {
-        let mut victims = [Victim::default(); BATCH];
-        let table = &space.table;
-        let mut ring = *self.ring(lane);
-        let enough = ring.capacity() / BATCH_SHARE;
-        let mut words = 0_usize;
-        let mut loaded = false;
-        for victim in &mut victims {
-            if words > enough {
-                break;
-            }
-            let Some(place) = ring.front() else { break };
-            let Some(entry) = Entry::read(table.region, place) else {
-                break;
-            };
-            *victim = Victim {
-                place,
-                words: entry.words(),
-                hash: None,
-            };
-            if !entry.is_dead() {
-                entry.copy_key(&mut self.key);
-                let hash = hash_of(space.hasher, &self.key);
-                loaded ^= table.touch(hash);
-                victim.hash = Some(hash);
-            }
-            words = words.wrapping_add(victim.words);
-            ring.pop(victim.words, false);
-        }
-        std::hint::black_box(loaded);
-        victims
-    }
 }
 
-/// The hash of a key, as every use of it must compute it.
-#[inline]
-pub(crate) fn hash_of(hasher: &impl BuildHasher, key: &[u8]) -> u64 {
-    let mut hasher = hasher.build_hasher();
-    hasher.write(key);
-    hasher.finish()
+/// Whether an entry was read often enough to stay. In main, that takes one of
+/// its marks.
+fn was_read(table: &Table<'_>, lane: Lane, slot: Slot) -> bool {
+    match lane {
+        Lane::Probation => table.marks(slot) >= PROMOTION,
+        Lane::Main => table.unmark(slot),
+    }
 }
 
 fn is_expired(table: &Table<'_>, slot: Slot, now: u64) -> bool {

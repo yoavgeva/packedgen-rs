@@ -4,7 +4,8 @@ use std::error::Error;
 use std::fmt;
 
 use crate::bucket::{Bucket, SLOTS};
-use crate::entry::FIXED_WORDS;
+use crate::entry::{FIXED_WORDS, MAX_KEY, MAX_VALUE};
+use crate::ghost::Ghost;
 use crate::queues::Queues;
 use crate::shard::Shard;
 use crate::sync::zeroed;
@@ -15,8 +16,12 @@ const DEFAULT_AVERAGE: usize = 128;
 const DEFAULT_LARGEST: usize = 16 << 10;
 const MIN_MEMORY: usize = 64 << 10;
 const MAX_SHARDS: usize = 512;
-/// How many of the largest entries a shard has room for.
+/// How many of the largest entries a shard has room for by default...
 const LARGEST_PER_SHARD: usize = 8;
+/// ...and at least: a shard takes entries up to a quarter of its main ring.
+const LEAST_PER_SHARD: usize = 6;
+/// The least memory of a shard. Its fixed parts take about 1 KiB.
+const MIN_SHARD: usize = 8 << 10;
 /// The bytes of an entry besides its key and value: its header, half a word
 /// lost to rounding each of them, its share of the table, and its fingerprint.
 const OVERHEAD: usize = FIXED_WORDS * 8 + 7 + TABLE_BYTES + 2;
@@ -118,8 +123,9 @@ impl<S> ByteCacheBuilder<S> {
 
     /// The bytes of the largest key and value together that the cache must
     /// take; 16 KiB by default. It limits the number of shards, since each
-    /// must have room for several of these. A cache too small for it takes
-    /// what [`ByteCache::largest_entry`] says.
+    /// must have room for several of these. A cache with less memory than six
+    /// of them takes less, as does every cache for values of 16 MiB or more:
+    /// [`ByteCache::largest_entry`] says how much.
     ///
     /// # Examples
     ///
@@ -136,17 +142,19 @@ impl<S> ByteCacheBuilder<S> {
         self
     }
 
-    /// The number of shards, rounded up to a power of two, at most 512. Each
-    /// takes one writer at a time. The default follows from the memory and
-    /// the largest entry.
+    /// The most shards, rounded up to a power of two. Each takes one writer at
+    /// a time. The cache has fewer if they would be too small for the largest
+    /// entry, or smaller than 8 KiB, and never more than 512. The default
+    /// follows from the memory and the largest entry.
     ///
     /// # Examples
     ///
     /// ```
     /// use packedgen_bytes::ByteCacheBuilder;
     ///
-    /// let one = ByteCacheBuilder::new(1 << 20).shards(1).build()?;
-    /// let eight = ByteCacheBuilder::new(1 << 20).shards(8).build()?;
+    /// let small_entries = ByteCacheBuilder::new(1 << 20).largest_entry(1_000);
+    /// let one = small_entries.clone().shards(1).build()?;
+    /// let eight = small_entries.shards(8).build()?;
     /// assert!(one.largest_entry() > eight.largest_entry());
     /// # Ok::<(), packedgen_bytes::OutOfMemory>(())
     /// ```
@@ -215,18 +223,14 @@ impl<S> ByteCacheBuilder<S> {
     }
 
     fn plan(&self) -> Plan {
-        let by_size = self.memory
-            / self
-                .largest
-                .saturating_mul(LARGEST_PER_SHARD)
-                .max(MIN_MEMORY);
-        // The largest power of two that leaves each shard that much room.
-        let default = 1 << by_size.max(1).ilog2();
+        let largest = self.largest.min(MAX_KEY + MAX_VALUE);
+        let of = |shard: usize| power_of_two(self.memory / shard);
+        let default = of(largest.saturating_mul(LARGEST_PER_SHARD).max(MIN_MEMORY));
+        let most = of(largest.saturating_mul(LEAST_PER_SHARD).max(MIN_SHARD));
         let shards = self
             .shards
-            .unwrap_or(default)
-            .clamp(1, MAX_SHARDS)
-            .next_power_of_two();
+            .map_or(default, |asked| asked.min(MAX_SHARDS).next_power_of_two())
+            .min(most);
         let memory = (self.memory / shards).saturating_sub(size_of::<Shard>());
         let entries = (memory / self.average.saturating_add(OVERHEAD)).max(SLOTS);
         // Five slots for every four entries, in at least two buckets.
@@ -241,6 +245,11 @@ impl<S> ByteCacheBuilder<S> {
             remembered: entries,
         }
     }
+}
+
+/// The largest power of two up to `count`, between 1 and [`MAX_SHARDS`].
+fn power_of_two(count: usize) -> usize {
+    1 << count.clamp(1, MAX_SHARDS).ilog2()
 }
 
 /// The sizes of every shard.
@@ -262,7 +271,8 @@ impl Plan {
         // Past nine tenths, more and more keys find both of their buckets full.
         let most = self.buckets.saturating_mul(SLOTS * 9) / 10;
         let probation = self.words / PROBATION;
-        let writer = Writer::new(Queues::new(self.words, probation, most, self.remembered));
+        let ghost = Ghost::new(self.remembered).ok_or(OutOfMemory)?;
+        let writer = Writer::new(Queues::new(self.words, probation, most, ghost));
         Ok(Shard::new(
             buckets.into_boxed_slice(),
             zeroed(self.words).ok_or(OutOfMemory)?,

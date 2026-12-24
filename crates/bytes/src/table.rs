@@ -5,6 +5,11 @@ use crate::bucket::{Bucket, SLOTS};
 use crate::entry::Entry;
 use crate::sync::{ATTEMPTS, AtomicU64, pause};
 
+/// A read that copied this many words in vain uses up one more attempt, so
+/// that a large value is copied twice at most before the reader takes the
+/// lock.
+const WORDS_PER_ATTEMPT: usize = 512;
+
 /// The shared part of a shard: its buckets, and the words of its entries.
 #[derive(Clone, Copy)]
 pub(crate) struct Table<'a> {
@@ -26,8 +31,8 @@ struct Probe {
     tag: u8,
 }
 
-/// What a lookup found: the result of reading the entry, or the version of
-/// the home bucket at which the key was absent.
+/// What a lookup found: the result of reading the entry, or the arrivals in
+/// the home bucket when the key was absent.
 pub(crate) enum Search<R> {
     Found(R),
     Absent(u64),
@@ -93,11 +98,12 @@ impl<'a> Table<'a> {
             return Some(Search::Found(found));
         }
         if !home.overflows() {
-            return Some(Search::Absent(version));
+            return Some(Search::Absent(Bucket::arrivals(version)));
         }
         let other = self.buckets.get(self.alternate(probe))?;
         let (found, _) = self.search_bucket(other, probe.tag, key, mark, &mut read)?;
-        Some(found.map_or(Search::Absent(version), Search::Found))
+        let absent = Search::Absent(Bucket::arrivals(version));
+        Some(found.map_or(absent, Search::Found))
     }
 
     #[inline]
@@ -109,19 +115,24 @@ impl<'a> Table<'a> {
         mark: bool,
         read: &mut impl FnMut(Entry<'_>) -> R,
     ) -> Option<(Option<R>, u64)> {
-        for _ in 0..ATTEMPTS {
+        let mut left = ATTEMPTS;
+        while left != 0 {
             let Some(version) = bucket.version() else {
                 pause();
+                left = left.wrapping_sub(1);
                 continue;
             };
-            if let Ok(found) = self.search_once(bucket, version, tag, key, mark, read) {
-                return Some((found, version));
-            }
+            let copied = match self.search_once(bucket, version, tag, key, mark, read) {
+                Ok(found) => return Some((found, version)),
+                Err(copied) => copied,
+            };
+            left = left.saturating_sub(copied / WORDS_PER_ATTEMPT + 1);
         }
         None
     }
 
-    /// One pass over a bucket. An error if it changed meanwhile.
+    /// One pass over a bucket. If it changed meanwhile, the error says how
+    /// many words the pass read in vain.
     #[inline]
     fn search_once<R>(
         &self,
@@ -131,11 +142,12 @@ impl<'a> Table<'a> {
         key: &[u8],
         mark: bool,
         read: &mut impl FnMut(Entry<'_>) -> R,
-    ) -> Result<Option<R>, ()> {
+    ) -> Result<Option<R>, usize> {
         for slot in bucket.matching(tag) {
-            let found = Entry::read_of(self.region, bucket.place(slot), key).map(&mut *read);
+            let entry = Entry::read_of(self.region, bucket.place(slot), key);
+            let found = entry.map(&mut *read);
             if !bucket.is_still(version) {
-                return Err(());
+                return Err(entry.map_or(0, Entry::words));
             }
             if mark && found.is_some() {
                 bucket.mark(slot);
@@ -228,21 +240,27 @@ impl<'a> Table<'a> {
         }
     }
 
+    pub(crate) fn set_marks(&self, slot: Slot, marks: u32) {
+        if let Some(bucket) = self.bucket(slot) {
+            bucket.set_marks(slot.index, marks);
+        }
+    }
+
     pub(crate) fn marks(&self, slot: Slot) -> u32 {
         self.bucket(slot)
             .map_or(0, |bucket| bucket.marks(slot.index))
     }
 
-    /// The home bucket's version, which every entering or leaving entry of
-    /// that home changes.
-    pub(crate) fn home_version(&self, hash: u64) -> Option<u64> {
-        self.buckets.get(self.probe(hash).home)?.version()
+    /// The arrivals in the home bucket of a hash.
+    pub(crate) fn arrivals(&self, hash: u64) -> Option<u64> {
+        let home = self.buckets.get(self.probe(hash).home)?;
+        home.version().map(Bucket::arrivals)
     }
 
-    /// Outdates every absence a reader saw for keys of this home.
-    pub(crate) fn turn_home(&self, hash: u64) {
+    /// Outdates every absence that a reader saw for this hash.
+    pub(crate) fn arrive(&self, hash: u64) {
         if let Some(home) = self.buckets.get(self.probe(hash).home) {
-            home.turn();
+            home.arrive();
         }
     }
 
@@ -253,7 +271,7 @@ impl<'a> Table<'a> {
         let home = self.buckets.get(probe.home)?;
         if let Some(index) = home.empty_slot() {
             home.enter(index, probe.tag, place, false);
-            home.turn();
+            home.arrive();
             return Some(Slot {
                 bucket: probe.home,
                 index,
@@ -264,7 +282,7 @@ impl<'a> Table<'a> {
         if let Some(index) = bucket.empty_slot() {
             home.count_overflow(true);
             bucket.enter(index, probe.tag, place, true);
-            home.turn();
+            home.arrive();
             return Some(Slot {
                 bucket: other,
                 index,
@@ -272,7 +290,7 @@ impl<'a> Table<'a> {
         }
         let index = (0..SLOTS).find(|index| self.relocate(probe.home, *index))?;
         home.enter(index, probe.tag, place, false);
-        home.turn();
+        home.arrive();
         Some(Slot {
             bucket: probe.home,
             index,

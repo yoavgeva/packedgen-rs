@@ -3,15 +3,9 @@
 use std::fmt;
 use std::hash::BuildHasher;
 
-use crate::entry::{Entry, FIXED_WORDS};
-use crate::queues::{Space, hash_of};
+use crate::entry::FIXED_WORDS;
 use crate::shard::Shard;
-use crate::table::Search;
-use crate::writer::Write;
-use crate::{
-    ByteCacheBuilder, DefaultHashBuilder, Info, Lookup, Memory, Options, OutOfMemory, Outcome,
-    Stats, Vacancy, ValueBuffer, Version,
-};
+use crate::{ByteCacheBuilder, DefaultHashBuilder, Memory, OutOfMemory, Stats};
 
 /// A concurrent cache for byte keys and values, of a fixed size.
 ///
@@ -40,6 +34,8 @@ pub struct ByteCache<S = DefaultHashBuilder> {
     pub(crate) shards: Box<[Shard]>,
     /// Shifts a hash down to a shard's index.
     shift: u32,
+    memory: Memory,
+    largest: usize,
     pub(crate) hasher: S,
 }
 
@@ -65,12 +61,27 @@ impl ByteCache {
     }
 }
 
-fn info(entry: Entry<'_>) -> Info {
-    Info {
-        version: Version(entry.version()),
-        expires_at: entry.expires_at(),
-        length: entry.value_length(),
-    }
+fn memory(shards: &[Shard]) -> Memory {
+    shards.iter().fold(Memory::default(), |sum, shard| {
+        let (table, entries) = shard.bytes();
+        let history = shard.write(|writer, _| writer.queues.ghost_bytes());
+        Memory {
+            entries: sum.entries.saturating_add(entries),
+            table: sum.table.saturating_add(table),
+            history: sum.history.saturating_add(history),
+            fixed: sum.fixed.saturating_add(size_of::<Shard>()),
+        }
+    })
+}
+
+/// The bytes of key and value that every entry the shard takes may have.
+fn largest_entry(shard: &Shard) -> usize {
+    let words = shard.write(|writer, _| writer.queues.max_words());
+    // A header, a deadline, and a word lost to rounding.
+    let words = words.saturating_sub(FIXED_WORDS + 2);
+    words
+        .saturating_mul(size_of::<u64>())
+        .min(crate::entry::MAX_VALUE)
 }
 
 impl<S> ByteCache<S> {
@@ -78,6 +89,8 @@ impl<S> ByteCache<S> {
     pub(crate) fn from_shards(shards: Box<[Shard]>, hasher: S) -> Self {
         let shift = u64::BITS.wrapping_sub(shards.len().trailing_zeros());
         Self {
+            memory: memory(&shards),
+            largest: shards.first().map_or(0, largest_entry),
             shards,
             shift,
             hasher,
@@ -159,21 +172,13 @@ impl<S> ByteCache<S> {
     /// # Ok::<(), packedgen_bytes::OutOfMemory>(())
     /// ```
     #[must_use]
-    pub fn memory(&self) -> Memory {
-        self.shards.iter().fold(Memory::default(), |sum, shard| {
-            let (table, entries) = shard.bytes();
-            let history = shard.write(|writer, _| writer.queues.ghost_bytes());
-            Memory {
-                entries: sum.entries.saturating_add(entries),
-                table: sum.table.saturating_add(table),
-                history: sum.history.saturating_add(history),
-                fixed: sum.fixed.saturating_add(size_of::<Shard>()),
-            }
-        })
+    pub const fn memory(&self) -> Memory {
+        self.memory
     }
 
-    /// The most bytes a key and its value may have together. A larger entry
-    /// is [`Outcome::TooLarge`].
+    /// The bytes that a key and its value may have together for certain. An
+    /// entry a few bytes larger may fit too; any other is
+    /// [`Outcome::TooLarge`](crate::Outcome::TooLarge), as is a key of more than 65,535 bytes.
     ///
     /// # Examples
     ///
@@ -186,16 +191,8 @@ impl<S> ByteCache<S> {
     /// # Ok::<(), packedgen_bytes::OutOfMemory>(())
     /// ```
     #[must_use]
-    pub fn largest_entry(&self) -> usize {
-        let words = self
-            .shards
-            .first()
-            .map_or(0, |shard| shard.write(|w, _| w.queues.max_words()));
-        // A header, a deadline, and a word lost to rounding.
-        let words = words.saturating_sub(FIXED_WORDS + 2);
-        words
-            .saturating_mul(size_of::<u64>())
-            .min(crate::entry::MAX_VALUE)
+    pub const fn largest_entry(&self) -> usize {
+        self.largest
     }
 
     /// Removes every entry, one shard at a time.
@@ -220,7 +217,7 @@ impl<S> ByteCache<S> {
 
 impl<S: BuildHasher> ByteCache<S> {
     #[inline]
-    fn shard(&self, hash: u64) -> Option<&Shard> {
+    pub(crate) fn shard(&self, hash: u64) -> Option<&Shard> {
         // Another multiply than the table's, so a shard's keys still spread
         // over its buckets. A lone shard's shift of 64 gives zero.
         let index = hash
@@ -228,147 +225,6 @@ impl<S: BuildHasher> ByteCache<S> {
             .checked_shr(self.shift)
             .unwrap_or(0);
         self.shards.get(usize::try_from(index).ok()?)
-    }
-
-    /// Copies the value of `key` into `value`, if it is here and has not
-    /// expired at `now`, and counts the entry as read.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use packedgen_bytes::{ByteCache, Options};
-    ///
-    /// let cache = ByteCache::new(1 << 20)?;
-    /// cache.insert(b"k", b"value", Options::default());
-    /// let mut value = Vec::new();
-    /// if cache.get(b"k", 0, &mut value).is_hit() {
-    ///     assert_eq!(value, b"value");
-    /// }
-    /// # Ok::<(), packedgen_bytes::OutOfMemory>(())
-    /// ```
-    #[inline]
-    pub fn get(&self, key: &[u8], now: u64, value: &mut impl ValueBuffer) -> Lookup {
-        self.look_up(key, now, true, value)
-    }
-
-    /// Finds `key` without copying its value or counting it as read.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use packedgen_bytes::{ByteCache, Options};
-    ///
-    /// let cache = ByteCache::new(1 << 20)?;
-    /// cache.insert(b"k", b"value", Options::default());
-    /// assert!(cache.info(b"k", 0).is_hit());
-    /// # Ok::<(), packedgen_bytes::OutOfMemory>(())
-    /// ```
-    #[inline]
-    pub fn info(&self, key: &[u8], now: u64) -> Lookup {
-        self.look_up(key, now, false, &mut ())
-    }
-
-    #[inline]
-    fn look_up(&self, key: &[u8], now: u64, mark: bool, value: &mut impl ValueBuffer) -> Lookup {
-        let hash = hash_of(&self.hasher, key);
-        let Some(shard) = self.shard(hash) else {
-            return Lookup::Miss(Vacancy(u64::MAX));
-        };
-        let found = shard.search(hash, key, mark, |entry| {
-            if entry.is_expired(now) {
-                return Lookup::Expired(info(entry));
-            }
-            entry.copy_value(value);
-            Lookup::Hit(info(entry))
-        });
-        match found {
-            Search::Found(lookup) => lookup,
-            Search::Absent(version) => Lookup::Miss(Vacancy(version)),
-        }
-    }
-
-    /// Writes `key` and `value`. When this returns, every thread sees the new
-    /// value or, if it was too large, none; never the one before.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use packedgen_bytes::{ByteCache, Condition, Lookup, Options, Outcome};
-    ///
-    /// let cache = ByteCache::new(1 << 20)?;
-    /// cache.insert(b"k", b"1", Options::default());
-    /// let Lookup::Hit(seen) = cache.info(b"k", 0) else { return Ok(()) };
-    ///
-    /// // Only if nobody wrote it since:
-    /// let update = Options { condition: Condition::Unchanged(seen.version), ..Options::default() };
-    /// assert!(matches!(cache.insert(b"k", b"2", update), Outcome::Stored(_)));
-    /// assert_eq!(cache.insert(b"k", b"3", update), Outcome::Changed);
-    /// # Ok::<(), packedgen_bytes::OutOfMemory>(())
-    /// ```
-    pub fn insert(&self, key: &[u8], value: &[u8], options: Options) -> Outcome {
-        let hash = hash_of(&self.hasher, key);
-        let Some(shard) = self.shard(hash) else {
-            return Outcome::TooLarge;
-        };
-        let write = Write {
-            hash,
-            key,
-            value,
-            options,
-        };
-        shard.write(|writer, table| {
-            let space = Space {
-                table: *table,
-                hasher: &self.hasher,
-                now: options.now,
-            };
-            writer.insert(&space, &write)
-        })
-    }
-
-    /// Removes `key`, and makes every [`Vacancy`] seen for it fail. Returns
-    /// whether it had an entry.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use packedgen_bytes::{ByteCache, Options};
-    ///
-    /// let cache = ByteCache::new(1 << 20)?;
-    /// cache.insert(b"k", b"v", Options::default());
-    /// assert!(cache.remove(b"k"));
-    /// assert!(!cache.remove(b"k"));
-    /// # Ok::<(), packedgen_bytes::OutOfMemory>(())
-    /// ```
-    pub fn remove(&self, key: &[u8]) -> bool {
-        self.remove_at(key, None)
-    }
-
-    /// Removes `key` if its entry is still the one that `version` names.
-    /// Returns whether it was.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use packedgen_bytes::{ByteCache, Lookup, Options};
-    ///
-    /// let cache = ByteCache::new(1 << 20)?;
-    /// cache.insert(b"k", b"v", Options { expires_at: 5, ..Options::default() });
-    /// if let Lookup::Expired(old) = cache.info(b"k", 6) {
-    ///     assert!(cache.remove_if(b"k", old.version));
-    /// }
-    /// assert!(cache.is_empty());
-    /// # Ok::<(), packedgen_bytes::OutOfMemory>(())
-    /// ```
-    pub fn remove_if(&self, key: &[u8], version: Version) -> bool {
-        self.remove_at(key, Some(version))
-    }
-
-    fn remove_at(&self, key: &[u8], version: Option<Version>) -> bool {
-        let hash = hash_of(&self.hasher, key);
-        self.shard(hash).is_some_and(|shard| {
-            shard.write(|writer, table| writer.remove(table, hash, key, version))
-        })
     }
 }
 

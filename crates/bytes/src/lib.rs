@@ -5,7 +5,8 @@
 //! wants its hot values in memory:
 //!
 //! - **Reads take no lock.** They copy the value out and check that no writer
-//!   changed it meanwhile. A read never waits for another read.
+//!   changed it meanwhile. Only a read that writers disturb again and again
+//!   waits for the shard's lock.
 //! - **Entries live in one block of memory**, key and value side by side, with
 //!   no allocation for each. An overwrite that fits reuses the entry's place.
 //! - **The caller passes the time**, in any unit, so expiry follows the
@@ -13,6 +14,7 @@
 //! - **Writes can be conditional.** A lookup that misses returns a
 //!   [`Vacancy`], and a write with it fails if the key was written or removed
 //!   since, so a slow read from disk can't bring back an old value.
+//! - **A deadline can change** without the value or its version.
 //! - **Eviction is S3-FIFO**, which keeps a scan of cold keys from pushing out
 //!   the hot ones.
 //! - **There is no unsafe code**, no background thread, and no state outside
@@ -42,15 +44,19 @@
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("packedgen-bytes supports only 64-bit targets");
 
+mod batch;
 mod bucket;
 mod builder;
 mod cache;
 mod entry;
 mod ghost;
 mod queues;
+mod reads;
 mod ring;
 mod scan;
 mod shard;
+mod space;
+mod stats;
 mod sync;
 mod table;
 #[cfg(test)]
@@ -58,13 +64,18 @@ mod tests;
 mod types;
 mod words;
 mod writer;
+mod writes;
 
 pub use builder::{ByteCacheBuilder, OutOfMemory};
 pub use cache::ByteCache;
 pub use scan::Cursor;
-pub use types::{
-    Condition, Info, Lookup, Memory, Options, Outcome, Stats, Vacancy, ValueBuffer, Version,
-};
+pub use stats::{Memory, Stats};
+pub use types::{Condition, Info, Lookup, Options, Outcome, Vacancy, ValueBuffer, Version};
+
+/// Compiles the README's example.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
 
 /// The hasher a [`ByteCache`] uses unless its builder is given another:
 /// foldhash's fast hasher, seeded at random for each cache.

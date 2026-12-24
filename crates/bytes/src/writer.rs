@@ -4,7 +4,8 @@ use std::hash::BuildHasher;
 use std::sync::atomic::Ordering::Release;
 
 use crate::entry::{Entry, Header};
-use crate::queues::{Queues, Space};
+use crate::queues::{Queues, Standing};
+use crate::space::Space;
 use crate::sync::fence;
 use crate::table::{Slot, Table};
 use crate::{Condition, Options, Outcome, Vacancy, Version};
@@ -38,40 +39,50 @@ impl Writer {
         let table = &space.table;
         let found = table.find(write.hash, write.key);
         if !holds(table, write, found) {
+            // The store may have changed even so. A fill that read it before
+            // must not succeed.
+            if found.is_none() && matches!(write.options.condition, Condition::Unchanged(_)) {
+                table.arrive(write.hash);
+            }
             return Outcome::Changed;
         }
-        let header = Header::new(
-            write.key.len(),
-            write.value.len(),
-            write.options.expires_at != 0,
-        )
-        .filter(|header| header.words() <= self.queues.max_words());
-        let Some(header) = header else {
-            // The old value is out of date, so it goes even though the new
-            // one can't come.
-            match found {
-                Some(slot) => self.queues.discard(table, slot),
-                None => table.turn_home(write.hash),
-            }
-            return Outcome::TooLarge;
-        };
         self.version = self.version.wrapping_add(1);
-        let version = self.version;
-        if let Some(slot) = found {
-            if Self::overwrite(table, slot, header, version, write) {
-                return Outcome::Stored(Version(version));
-            }
-            self.queues.discard(table, slot);
+        self.put(space, write, found, self.version)
+    }
+
+    /// Writes an entry with `version` in the place of the one in `found`.
+    fn put(
+        &mut self,
+        space: &Space<'_, impl BuildHasher>,
+        write: &Write<'_>,
+        found: Option<Slot>,
+        version: u64,
+    ) -> Outcome {
+        let table = &space.table;
+        let expires = write.options.expires_at != 0;
+        let header = Header::new(write.key.len(), write.value.len(), expires)
+            .filter(|header| header.words() <= self.queues.max_words());
+        if let (Some(header), Some(slot)) = (header, found)
+            && Self::overwrite(table, slot, header, version, write)
+        {
+            return Outcome::Stored(Version(version));
         }
-        let Some(place) = self.queues.make_place(space, write.hash, header.words()) else {
-            table.turn_home(write.hash);
+        // The old value is out of date, so it goes even if the new one can't
+        // come.
+        let was = found.map_or_else(Standing::default, |slot| self.queues.discard(table, slot));
+        let place = header.and_then(|header| {
+            let words = header.words();
+            self.queues.make_place(space, write.hash, words, was)
+        });
+        let (Some(header), Some(place)) = (header, place) else {
+            table.arrive(write.hash);
             return Outcome::TooLarge;
         };
         // Before the words change: a reader still copying what was there
         // sees the version of the bucket that entry left.
         fence(Release);
         write.store(table, place, header, version);
-        self.queues.enter(table, write.hash, place);
+        self.queues.enter(table, write.hash, place, was);
         Outcome::Stored(Version(version))
     }
 
@@ -105,11 +116,54 @@ impl Writer {
         let found = table.find(hash, key);
         let slot = found.filter(|slot| version.is_none_or(|version| is_at(table, *slot, version)));
         match slot {
-            Some(slot) => self.queues.discard(table, slot),
-            None if version.is_none() => table.turn_home(hash),
+            Some(slot) => _ = self.queues.discard(table, slot),
+            // As for a write whose condition fails.
+            None if found.is_none() => table.arrive(hash),
             None => {}
         }
         slot.is_some()
+    }
+
+    /// Changes the deadline of the key's entry, if it has `version` where one
+    /// is given. Returns whether the entry is there with the new deadline.
+    pub(crate) fn expire(
+        &mut self,
+        space: &Space<'_, impl BuildHasher>,
+        hash: u64,
+        key: &[u8],
+        expires_at: u64,
+        version: Option<Version>,
+    ) -> bool {
+        let table = &space.table;
+        let found = table.find(hash, key);
+        let Some((slot, (_, entry))) = found.and_then(|slot| Some((slot, table.entry(slot)?)))
+        else {
+            table.arrive(hash);
+            return false;
+        };
+        if version.is_some_and(|version| entry.version() != version.0) {
+            return false;
+        }
+        if entry.expires_at() == expires_at {
+            return true;
+        }
+        if entry.has_room_to_expire() {
+            table.change(slot, || entry.set_deadline(expires_at));
+            return true;
+        }
+        let mut value = Vec::new();
+        entry.copy_value(&mut value);
+        let options = Options {
+            expires_at,
+            ..Options::default()
+        };
+        let write = Write {
+            hash,
+            key,
+            value: &value,
+            options,
+        };
+        self.put(space, &write, found, entry.version()) != Outcome::TooLarge
     }
 
     /// Removes every entry.
@@ -119,7 +173,7 @@ impl Writer {
                 table.leave(slot);
             }
             if let Some(bucket) = table.buckets.get(bucket) {
-                bucket.turn();
+                bucket.arrive();
             }
         }
         self.queues.clear();
@@ -152,8 +206,8 @@ fn holds(table: &Table<'_>, write: &Write<'_>, found: Option<Slot>) -> bool {
         Condition::Always => true,
         Condition::Absent => found.is_none(),
         Condition::Unchanged(version) => found.is_some_and(|slot| is_at(table, slot, version)),
-        Condition::Vacant(Vacancy(version)) => {
-            found.is_none() && table.home_version(write.hash) == Some(version)
+        Condition::Vacant(Vacancy(arrivals)) => {
+            found.is_none() && table.arrivals(write.hash) == Some(arrivals)
         }
     }
 }

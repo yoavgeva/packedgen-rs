@@ -1,0 +1,98 @@
+//! What leaves a ring next, and how much work one write may do about it.
+
+use std::hash::BuildHasher;
+
+use crate::entry::{Entry, KeyPart};
+use crate::ring::Ring;
+use crate::space::{Space, hash_of_entry};
+
+/// Entries evicted together, so that the loads of their buckets overlap.
+const BATCH: usize = 8;
+/// A batch ends early once it holds one word in this many of its ring.
+const BATCH_SHARE: usize = 64;
+/// Entries that one write may move to main's tail instead of evicting them.
+/// It then evicts the next ones even if they were read, which bounds the time
+/// it holds the lock for.
+const MAX_MOVED: usize = 64;
+/// The words that it may move, unless it writes a large entry itself.
+const MAX_MOVED_WORDS: usize = 32 << 10;
+
+/// What a write needs from the entries it evicts.
+#[derive(Clone, Copy)]
+pub(crate) enum Need {
+    /// Fewer entries.
+    Slot,
+    /// Room for this many words in the ring they leave.
+    Words(usize),
+}
+
+/// What one write may still move.
+pub(crate) struct Budget {
+    entries: usize,
+    words: usize,
+}
+
+impl Budget {
+    /// For the write of an entry of `words` words.
+    pub(crate) fn new(words: usize) -> Self {
+        Self {
+            entries: MAX_MOVED,
+            words: words.saturating_mul(8).max(MAX_MOVED_WORDS),
+        }
+    }
+
+    pub(crate) fn is_spent(&self) -> bool {
+        self.entries == 0 || self.words == 0
+    }
+
+    pub(crate) fn spend(&mut self, words: usize) {
+        self.entries = self.entries.saturating_sub(1);
+        self.words = self.words.saturating_sub(words);
+    }
+}
+
+/// An entry at the head of a ring.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Victim {
+    pub(crate) place: usize,
+    pub(crate) words: usize,
+    /// The hash of its key, or `None` if it already left the table.
+    pub(crate) hash: Option<u64>,
+}
+
+/// The entries at the head of `ring`, with the hashes of their keys. Their
+/// buckets are loaded on the way, so that those loads overlap.
+pub(crate) fn victims<S: BuildHasher>(
+    space: &Space<'_, S>,
+    mut ring: Ring,
+    part: &mut KeyPart,
+) -> impl Iterator<Item = Victim> + use<S> {
+    let mut victims = [Victim::default(); BATCH];
+    let table = &space.table;
+    let enough = ring.capacity() / BATCH_SHARE;
+    let mut words = 0_usize;
+    let mut loaded = false;
+    for victim in &mut victims {
+        if words > enough {
+            break;
+        }
+        let Some(place) = ring.front() else { break };
+        let Some(entry) = Entry::read(table.region, place) else {
+            break;
+        };
+        *victim = Victim {
+            place,
+            words: entry.words(),
+            hash: None,
+        };
+        if !entry.is_dead() {
+            let hash = hash_of_entry(space.hasher, entry, part);
+            loaded ^= table.touch(hash);
+            victim.hash = Some(hash);
+        }
+        words = words.wrapping_add(victim.words);
+        ring.pop(victim.words, false);
+    }
+    std::hint::black_box(loaded);
+    victims.into_iter().take_while(|victim| victim.words != 0)
+}

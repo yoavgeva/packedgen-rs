@@ -3,7 +3,7 @@
 
 /// One 16-bit fingerprint per lane; a newer key replaces an older one that
 /// shares its lane.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Ghost(Box<[u16]>);
 
 /// The lane and the fingerprint of a key, from separate bits of its hash.
@@ -13,8 +13,11 @@ fn split(hash: u64) -> (u64, u16) {
 }
 
 impl Ghost {
-    pub(crate) fn new(lanes: usize) -> Self {
-        Self(vec![0; lanes].into_boxed_slice())
+    /// Room for `lanes` fingerprints, or `None` if the system refuses it.
+    pub(crate) fn new(lanes: usize) -> Option<Self> {
+        bytemuck::allocation::try_zeroed_slice_box(lanes)
+            .map(Self)
+            .ok()
     }
 
     pub(crate) fn bytes(&self) -> usize {

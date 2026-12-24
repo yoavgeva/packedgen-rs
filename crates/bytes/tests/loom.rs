@@ -4,6 +4,8 @@
 
 #![allow(dead_code, reason = "the models use only a part of the source files")]
 
+#[path = "../src/batch.rs"]
+mod batch;
 #[path = "../src/bucket.rs"]
 mod bucket;
 #[path = "../src/entry.rs"]
@@ -16,6 +18,8 @@ mod queues;
 mod ring;
 #[path = "../src/shard.rs"]
 mod shard;
+#[path = "../src/space.rs"]
+mod space;
 #[path = "../src/table.rs"]
 mod table;
 #[path = "../src/types.rs"]
@@ -146,8 +150,10 @@ use loom::thread::{self, JoinHandle};
 
 use bucket::Bucket;
 use entry::{Entry, Header};
-use queues::{Queues, Space};
+use ghost::Ghost;
+use queues::Queues;
 use shard::Shard;
+use space::Space;
 use sync::AtomicU64;
 use table::{Search, Table};
 pub(crate) use types::{Condition, Options, Outcome, Vacancy, ValueBuffer, Version};
@@ -190,7 +196,7 @@ fn parts(buckets: usize, words: usize) -> (Box<[Bucket]>, Box<[AtomicU64]>) {
 
 /// A writer whose main ring has `main` words, and no probation.
 fn writer(main: usize) -> Writer {
-    Writer::new(Queues::new(main, 0, 30, 4))
+    Writer::new(Queues::new(main, 0, 30, Ghost::default()))
 }
 
 /// A shard of two buckets whose main ring has `main` words.
@@ -429,6 +435,17 @@ fn slow_fill(change: fn(&Shard)) {
 #[test]
 fn a_fill_loses_to_a_write() {
     slow_fill(|shard| set(shard, 1, &[20]));
+}
+
+/// The writer's condition fails, because the key is absent or the late fill
+/// came first, so it removes the key.
+#[test]
+fn a_fill_loses_to_a_failed_write_and_a_removal() {
+    slow_fill(|shard| {
+        let unchanged = Condition::Unchanged(Version(99));
+        assert_eq!(insert(shard, 1, &[20], unchanged), Outcome::Changed);
+        remove(shard, 1);
+    });
 }
 
 #[test]

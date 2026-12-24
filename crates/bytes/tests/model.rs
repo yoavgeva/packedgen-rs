@@ -90,7 +90,12 @@ impl Model {
 
     fn get(&mut self, key: &[u8]) -> Checked {
         let mut value = vec![1, 2, 3];
-        match self.cache.get(key, self.now, &mut value) {
+        let found = if self.random.one_in(4) {
+            self.cache.peek(key, self.now, &mut value)
+        } else {
+            self.cache.get(key, self.now, &mut value)
+        };
+        match found {
             Lookup::Hit(info) => {
                 let written = self.check_info(key, &info)?;
                 if value != written.value {
@@ -194,6 +199,31 @@ impl Model {
         Ok(())
     }
 
+    /// Changes a deadline, which leaves the value and the version alone.
+    fn expire(&mut self, key: &[u8]) -> Checked {
+        let present = self.cache.info(key, 0).is_hit();
+        let expires_at = self.now + self.random.below(200);
+        let expires_at = expires_at * u64::from(!self.random.one_in(3));
+        let version = self.written.get(key).map(|written| written.version);
+        let changed = match version.filter(|_| self.random.one_in(2)) {
+            Some(version) => self.cache.expire_if(key, expires_at, version),
+            None => self.cache.expire(key, expires_at),
+        };
+        if changed != present {
+            // The one entry that a deadline makes too large is removed.
+            let gone = present && !self.cache.info(key, 0).is_hit();
+            let length = self.written.get(key).map_or(0, |old| old.value.len());
+            if !gone || length + key.len() + 8 < self.largest() {
+                return Err(format!("changed: {changed}, present: {present}"));
+            }
+        }
+        if let Some(written) = self.written.get_mut(key) {
+            written.expires_at = expires_at;
+        }
+        self.vacancies.remove(key);
+        Ok(())
+    }
+
     /// Removes expired entries, and checks every entry on the way.
     fn scan(&mut self) -> Checked {
         let mut cursor = Some(Cursor::START);
@@ -204,7 +234,7 @@ impl Model {
             cursor = self.cache.scan(from, 7, |key, info| {
                 seen += 1;
                 wrong.extend(self.check_info(key, info).err());
-                let keep = info.expires_at == 0 || info.expires_at > self.now;
+                let keep = !info.is_expired(self.now);
                 removed.extend((!keep).then(|| key.to_vec()));
                 keep
             });
@@ -234,8 +264,9 @@ impl Model {
                     Err("entries after clear".into())
                 }
             }
-            2..=99 => self.remove(&key),
-            100..=499 => self.insert(&key),
+            2..=79 => self.remove(&key),
+            80..=149 => self.expire(&key),
+            150..=499 => self.insert(&key),
             _ => self.get(&key),
         }
     }

@@ -36,6 +36,9 @@ pub trait ValueBuffer {
     /// A lookup calls this again if a writer got in the way of its copy, with
     /// another length perhaps. The content counts only once the lookup
     /// returned [`Lookup::Hit`].
+    ///
+    /// The last of many such calls comes with a lock held. Don't wait in it
+    /// and don't use the cache, or the lookup may never return.
     fn room(&mut self, length: usize) -> &mut [u8];
 }
 
@@ -56,7 +59,8 @@ impl ValueBuffer for () {
 }
 
 /// Names one write of a key. No later write of the same key has the same
-/// version, not even after the key was removed.
+/// version, not even after the key was removed. It means nothing to another
+/// cache.
 ///
 /// # Examples
 ///
@@ -72,7 +76,43 @@ impl ValueBuffer for () {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Version(pub(crate) u64);
 
-/// Names a moment at which a key was absent. See [`Condition::Vacant`].
+impl Version {
+    /// The version as an integer, for a host that keeps it outside of Rust.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use packedgen_bytes::Version;
+    ///
+    /// assert_eq!(Version::from_bits(7).to_bits(), 7);
+    /// ```
+    #[must_use]
+    pub const fn to_bits(self) -> u64 {
+        self.0
+    }
+
+    /// The version that [`Version::to_bits`] gave. Any other number names
+    /// some other write or none.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use packedgen_bytes::{ByteCache, Options, Outcome, Version};
+    ///
+    /// let cache = ByteCache::new(1 << 20)?;
+    /// let Outcome::Stored(version) = cache.insert(b"k", b"v", Options::default()) else { return Ok(()) };
+    /// let kept = version.to_bits();
+    /// assert!(cache.remove_if(b"k", Version::from_bits(kept)));
+    /// # Ok::<(), packedgen_bytes::OutOfMemory>(())
+    /// ```
+    #[must_use]
+    pub const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+}
+
+/// Names a moment at which a key was absent. See [`Condition::Vacant`]. It
+/// means nothing for another key or to another cache.
 ///
 /// # Examples
 ///
@@ -88,6 +128,43 @@ pub struct Version(pub(crate) u64);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Vacancy(pub(crate) u64);
+
+impl Vacancy {
+    /// The vacancy as an integer, for a host that keeps it outside of Rust.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use packedgen_bytes::Vacancy;
+    ///
+    /// assert_eq!(Vacancy::from_bits(7).to_bits(), 7);
+    /// ```
+    #[must_use]
+    pub const fn to_bits(self) -> u64 {
+        self.0
+    }
+
+    /// The vacancy that [`Vacancy::to_bits`] gave. A made-up number can let
+    /// an old value in.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use packedgen_bytes::{ByteCache, Condition, Lookup, Options, Outcome, Vacancy};
+    ///
+    /// let cache = ByteCache::new(1 << 20)?;
+    /// let Lookup::Miss(vacancy) = cache.info(b"k", 0) else { return Ok(()) };
+    /// let kept = vacancy.to_bits();
+    /// let condition = Condition::Vacant(Vacancy::from_bits(kept));
+    /// let fill = cache.insert(b"k", b"v", Options { condition, ..Options::default() });
+    /// assert!(matches!(fill, Outcome::Stored(_)));
+    /// # Ok::<(), packedgen_bytes::OutOfMemory>(())
+    /// ```
+    #[must_use]
+    pub const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+}
 
 /// What a cache knows of an entry besides its value.
 ///
@@ -110,6 +187,26 @@ pub struct Info {
     pub expires_at: u64,
     /// The value's length in bytes.
     pub length: usize,
+}
+
+impl Info {
+    /// Whether the entry has a deadline and `now` reached it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use packedgen_bytes::{ByteCache, Lookup, Options};
+    ///
+    /// let cache = ByteCache::new(1 << 20)?;
+    /// cache.insert(b"k", b"value", Options::default());
+    /// let Lookup::Hit(info) = cache.info(b"k", 10) else { return Ok(()) };
+    /// assert!(!info.is_expired(u64::MAX), "it has no deadline");
+    /// # Ok::<(), packedgen_bytes::OutOfMemory>(())
+    /// ```
+    #[must_use]
+    pub const fn is_expired(&self, now: u64) -> bool {
+        self.expires_at != 0 && self.expires_at <= now
+    }
 }
 
 /// What a lookup found.
@@ -179,10 +276,13 @@ pub enum Condition {
     Absent,
     /// If the key's entry is still the one of this write.
     Unchanged(Version),
-    /// If the key has no entry and none was written or removed since the
-    /// lookup that returned this vacancy. A write or eviction of another key
-    /// can, rarely, make it fail too: the caller then keeps the value it has
-    /// and lets a later read fill the cache.
+    /// If the key has no entry, and no write, removal, or change of deadline
+    /// named it since the lookup that returned this vacancy, not even one
+    /// that failed for want of an entry.
+    ///
+    /// A key that enters the cache meanwhile can have the same effect by
+    /// chance, with odds of about eight to the number of entries. The caller
+    /// then keeps the value it has and lets a later read fill the cache.
     Vacant(Vacancy),
 }
 
@@ -203,8 +303,11 @@ pub enum Condition {
 pub struct Options {
     /// When the entry expires, or zero if it never does.
     pub expires_at: u64,
-    /// The time, so that eviction takes expired entries first. Zero, the
-    /// default, treats none as expired.
+    /// The time. Eviction then takes an expired entry it comes to even if it
+    /// was read. It doesn't look for expired ones: [`ByteCache::scan`] does.
+    /// Zero, the default, treats none as expired.
+    ///
+    /// [`ByteCache::scan`]: crate::ByteCache::scan
     pub now: u64,
     /// When the write takes effect.
     pub condition: Condition,
@@ -228,77 +331,10 @@ pub struct Options {
 pub enum Outcome {
     /// The entry is in the cache.
     Stored(Version),
-    /// The condition didn't hold, and nothing changed.
+    /// The condition didn't hold, and the key's entry, if it has one, stays as
+    /// it was. A store that changed its disk already must now remove the key.
     Changed,
-    /// The entry is larger than the cache takes, so the key now has none.
+    /// The entry is larger than the cache takes, so the key now has none. See
+    /// [`ByteCache::largest_entry`](crate::ByteCache::largest_entry).
     TooLarge,
-}
-
-/// What a cache holds and has evicted.
-///
-/// # Examples
-///
-/// ```
-/// use packedgen_bytes::{ByteCache, Options};
-///
-/// let cache = ByteCache::new(1 << 20)?;
-/// cache.insert(b"k", b"v", Options::default());
-/// let stats = cache.stats();
-/// assert_eq!((stats.entries, stats.evictions), (1, 0));
-/// assert!(stats.live_bytes > 0);
-/// # Ok::<(), packedgen_bytes::OutOfMemory>(())
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Stats {
-    /// The entries, expired ones included.
-    pub entries: usize,
-    /// The bytes those entries take, their headers and rounding included.
-    pub live_bytes: usize,
-    /// Entries evicted for room, since the cache was built.
-    pub evictions: u64,
-    /// Expired entries evicted, since the cache was built.
-    pub expirations: u64,
-}
-
-/// The memory a cache was built with, in bytes. It doesn't grow.
-///
-/// # Examples
-///
-/// ```
-/// use packedgen_bytes::ByteCache;
-///
-/// let cache = ByteCache::new(16 << 20)?;
-/// assert!(cache.memory().total() <= 16 << 20);
-/// # Ok::<(), packedgen_bytes::OutOfMemory>(())
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Memory {
-    /// The room for entries. The system commits it as entries first reach it.
-    pub entries: usize,
-    /// The table that finds them.
-    pub table: usize,
-    /// The eviction policy's memory of evicted keys.
-    pub history: usize,
-    /// The shards' fixed state.
-    pub fixed: usize,
-}
-
-impl Memory {
-    /// All of it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use packedgen_bytes::Memory;
-    ///
-    /// let memory = Memory { entries: 80, table: 10, history: 5, fixed: 5 };
-    /// assert_eq!(memory.total(), 100);
-    /// ```
-    #[must_use]
-    pub const fn total(&self) -> usize {
-        self.entries
-            .saturating_add(self.table)
-            .saturating_add(self.history)
-            .saturating_add(self.fixed)
-    }
 }

@@ -23,6 +23,10 @@ const MAX_SPARE: usize = 0xff;
 const EXPIRES: u64 = 1 << 48;
 const DEAD: u64 = 1 << 49;
 
+/// Room for a part of a key. Hashers don't give the same hash for bytes that
+/// come in other parts, so all keys are hashed in parts of this size.
+pub(crate) type KeyPart = [u8; 256];
+
 /// The lengths and flags of an entry, in its first word.
 #[derive(Clone, Copy)]
 pub(crate) struct Header(u64);
@@ -68,6 +72,19 @@ impl Header {
     }
 
     #[inline]
+    fn spare(self) -> usize {
+        field(self.0, SPARE_SHIFT, MAX_SPARE)
+    }
+
+    /// This header with a deadline. `None` if there is no spare word for it.
+    fn expiring(self) -> Option<Self> {
+        if self.expires() {
+            return Some(self);
+        }
+        (self.spare() != 0).then(|| Self(self.0.wrapping_sub(1 << SPARE_SHIFT) | EXPIRES))
+    }
+
+    #[inline]
     fn value_start(self) -> usize {
         value_start(self.key_length())
     }
@@ -86,8 +103,7 @@ impl Header {
     /// The words the entry takes, spare ones included.
     #[inline]
     pub(crate) fn words(self) -> usize {
-        self.used()
-            .wrapping_add(field(self.0, SPARE_SHIFT, MAX_SPARE))
+        self.used().wrapping_add(self.spare())
     }
 }
 
@@ -207,6 +223,38 @@ impl<'a> Entry<'a> {
     pub(crate) fn is_expired(self, now: u64) -> bool {
         let expires_at = self.expires_at();
         expires_at != 0 && expires_at <= now
+    }
+
+    /// Whether the entry can take a deadline without more words.
+    pub(crate) fn has_room_to_expire(self) -> bool {
+        self.header.expiring().is_some()
+    }
+
+    /// Changes the deadline, if there is room for one.
+    pub(crate) fn set_deadline(self, expires_at: u64) -> Option<()> {
+        let header = self.header.expiring()?;
+        self.words
+            .get(header.deadline())?
+            .store(expires_at, Relaxed);
+        self.words.first()?.store(header.0, Relaxed);
+        Some(())
+    }
+
+    /// Runs `each` on the key's bytes, copied to `room` part by part.
+    pub(crate) fn key_in_parts(self, room: &mut KeyPart, mut each: impl FnMut(&[u8])) {
+        let words = self.words.get(FIXED_WORDS..self.header.value_start());
+        let mut left = self.header.key_length();
+        for words in words
+            .unwrap_or_default()
+            .chunks(size_of::<KeyPart>() / size_of::<u64>())
+        {
+            let length = left.min(room.len());
+            if let Some(part) = room.get_mut(..length) {
+                words::copy(words, part);
+                each(part);
+            }
+            left = left.wrapping_sub(length);
+        }
     }
 
     pub(crate) fn copy_key(self, buffer: &mut impl ValueBuffer) {
