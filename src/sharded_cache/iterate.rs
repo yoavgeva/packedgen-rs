@@ -17,6 +17,8 @@ use super::weighter::Weighter;
 pub(super) struct Walk {
     pub(super) handles: Vec<u32>,
     next_shard: usize,
+    /// The clock as read for the shard it is in, once an entry with a
+    /// deadline needed it.
     pub(super) now: Option<u64>,
 }
 
@@ -85,10 +87,15 @@ where
     ///
     /// A shard's entries are those it held at one moment while the
     /// iteration reached it, so an entry written meanwhile may or may not
-    /// appear, and none appears twice. Iterating is not reading: entries are
-    /// neither marked as read nor counted in the statistics. The iterator
-    /// pins the cache, refreshing the pin between shards; see
-    /// [`ShardedCacheGuard::iter`] to borrow the entries instead.
+    /// appear, and none appears twice. Whether an entry has expired is
+    /// decided by one reading of the clock per shard, so entries that expire
+    /// before the iteration reaches their shard are skipped, and one that
+    /// expires while its shard is visited may still appear.
+    ///
+    /// Iterating is not reading: entries are neither marked as read nor
+    /// counted in the statistics. The iterator pins the cache, refreshing
+    /// the pin between shards; see [`ShardedCacheGuard::iter`] to borrow
+    /// the entries instead.
     pub fn iter(&self) -> impl Iterator<Item = (K, V)> + '_
     where
         K: Clone,
@@ -109,6 +116,8 @@ where
         }
         self.copy_shard(walk.next_shard, &mut walk.handles);
         walk.next_shard += 1;
+        // The caller may have taken long over the last shard.
+        walk.now = None;
         Some(())
     }
 

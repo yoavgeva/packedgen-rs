@@ -87,3 +87,33 @@ fn iterating_while_another_thread_writes_yields_consistent_entries() {
         }
     });
 }
+
+#[test]
+fn iteration_skips_entries_that_expire_before_it_reaches_their_shard() {
+    let filled = || {
+        let cache = ShardedCacheBuilder::new(1_000)
+            .shards(4)
+            .time_to_live(HOUR)
+            .build::<u64, u64>();
+        for key in 0..400 {
+            cache.insert(key, key);
+        }
+        cache
+    };
+    // The clock is read when the iteration reaches a shard, so what is left
+    // of the first is still yielded.
+    let cache = filled();
+    let first_shard = cache.shards[0].lock().len();
+    let mut iterated = cache.iter();
+    assert!(iterated.next().is_some());
+    cache.advance_clock(HOUR + MINUTE);
+    assert_eq!(iterated.count(), first_shard - 1);
+
+    let cache = filled();
+    let first_shard = cache.shards[0].lock().len();
+    let guard = cache.pin();
+    let mut borrowed = guard.iter();
+    assert!(borrowed.next().is_some());
+    cache.advance_clock(HOUR + MINUTE);
+    assert_eq!(borrowed.count(), first_shard - 1);
+}
