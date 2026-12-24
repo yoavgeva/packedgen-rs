@@ -118,6 +118,10 @@ impl Depot {
     /// Allocates an overflow chunk, all its slots vacant.
     #[allow(unsafe_code, reason = "allocates an overflow chunk")]
     fn add_chunk<'state>(&self, state: &'state mut DepotState) -> &'state mut OverflowChunk {
+        debug_assert!(
+            state.open.is_empty(),
+            "an open address names no overflow chunk"
+        );
         let layout = self.chunk_layout();
         // SAFETY: a slot has a nonzero size: it holds an `AtomicU64`.
         let start =
