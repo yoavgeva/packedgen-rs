@@ -19,6 +19,14 @@ thread_local! {
     /// Retirements this thread queued through the loop over any number of
     /// removed entries.
     pub(super) static LOOPED_RETIREMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Runs once, when a search on this thread has loaded a bucket's tag
+    /// word and has yet to load the handles of slots 0 to 7.
+    pub(super) static AFTER_TAGS_LOAD: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    /// Runs once, when a search on this thread has loaded a bucket's meta
+    /// word and has yet to load the handles of slots 8 and 9.
+    pub(super) static AFTER_META_LOAD: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
     /// Runs once, when a search on this thread has missed in a key's home
     /// and is about to search its alternate.
     pub(super) static BETWEEN_BUCKETS: std::cell::Cell<Option<Box<dyn FnOnce()>>> =

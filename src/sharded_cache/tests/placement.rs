@@ -215,6 +215,71 @@ fn readers_find_a_key_midway_through_its_move() {
     }
 }
 
+type Hook = thread::LocalKey<std::cell::Cell<Option<Box<dyn FnOnce()>>>>;
+
+/// Reads the key in `slot` of bucket 0 while a write, run at `hook`, moves
+/// it to its alternate and frees its slot, or gives the slot to another key
+/// if `reused`.
+fn read_a_key_moving_from(slot: usize, hook: &'static Hook, reused: bool) {
+    let cache = Arc::new(
+        ShardedCacheBuilder::new(64)
+            .shards(1)
+            .hasher(Identity)
+            .build::<u64, u64>(),
+    );
+    let shard = cache.view(0);
+    let mut unused = (1..).map(|index: u64| index.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut keys = |count: usize, wanted: (usize, usize)| -> Vec<u64> {
+        unused
+            .by_ref()
+            .filter(|&key| shard.candidates(key) == wanted)
+            .take(count)
+            .collect()
+    };
+    // Only the key in `slot` can move: the others in buckets 0 and 1 have
+    // the other of the two as their alternate.
+    let mut first = keys(SLOTS - 1, (0, 1));
+    let moving = keys(1, (0, 2))[0];
+    first.insert(slot, moving);
+    let second = keys(SLOTS, (1, 0));
+    let arriving = keys(1, (0, 1))[0];
+    for &key in first.iter().chain(&second) {
+        cache.insert(key, key);
+    }
+    assert!(shard.buckets[0].empty_slot().is_none());
+    assert!(shard.buckets[1].empty_slot().is_none());
+    let writer = Arc::clone(&cache);
+    hook.set(Some(Box::new(move || {
+        writer.insert(arriving, arriving);
+        if !reused {
+            writer.remove(&arriving);
+        }
+    })));
+    assert_eq!(
+        cache.get(&moving),
+        Some(moving),
+        "missed in slot {slot}, reused {reused}"
+    );
+    assert!(shard.buckets[2].is_displaced(0), "the key moved");
+    assert_eq!(shard.buckets[0].empty_slot(), (!reused).then_some(slot));
+}
+
+#[test]
+fn readers_find_a_key_whose_slot_empties_after_they_load_its_tag() {
+    // The word with the tags of slots 8 and 9 also counts the keys that
+    // moved to their alternates. A reader that loaded it before the move
+    // and the slot's handle after held a count of zero, and never looked
+    // in the alternate.
+    for reused in [false, true] {
+        for slot in 0..SLOTS {
+            read_a_key_moving_from(slot, &AFTER_TAGS_LOAD, reused);
+        }
+        for slot in WORD_SLOTS..SLOTS {
+            read_a_key_moving_from(slot, &AFTER_META_LOAD, reused);
+        }
+    }
+}
+
 #[test]
 fn colliding_keys_fill_their_two_buckets_and_unlink_cleanly() {
     // Every key shares one home bucket, so keys beyond its ten slots

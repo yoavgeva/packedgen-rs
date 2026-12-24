@@ -44,7 +44,7 @@ use parking_lot::Mutex;
 use crate::DefaultHashBuilder;
 use crate::sharded_arena::{OVERFLOW_HANDLE, PREFETCHED, STACK_BORROWS, STACK_SEARCHES, Slot};
 
-use super::bucket::{Bucket, META_TAG_HIGH_BITS, SLOTS, overflow, zero_tag_bytes};
+use super::bucket::{Bucket, META_TAG_HIGH_BITS, SLOTS, WORD_SLOTS, overflow, zero_tag_bytes};
 use super::builder::{DEFAULT_PROBATION_BPS, default_shards};
 use super::entry::{Handle, entry};
 use super::filters::{

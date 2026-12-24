@@ -11,7 +11,7 @@ use super::bucket::{
 use super::convert::to_index;
 use super::entry::Handle;
 #[cfg(test)]
-use super::probes::BETWEEN_BUCKETS;
+use super::probes::{AFTER_META_LOAD, AFTER_TAGS_LOAD, BETWEEN_BUCKETS};
 use super::shard::ShardView;
 
 /// A lookup reached an overflow handle with its key's tag.
@@ -127,9 +127,18 @@ impl<T> ShardView<'_, T> {
     ) -> Result<Option<Found<T>>, Overflowed> {
         let tag = tag(hash);
         let home = self.home(hash);
-        let (found, meta) = self.find_in::<DECODE_OVERFLOW>(home, tag, &mut matches)?;
-        if found.is_some() || overflow(meta) == 0 {
+        let (found, mut meta, passed) = self.find_in::<DECODE_OVERFLOW>(home, tag, &mut matches)?;
+        if found.is_some() {
             return Ok(found);
+        }
+        if passed {
+            // The key may have left the slot since the load of `meta`, whose
+            // count then predates its move to the alternate. The slot's
+            // handle was acquired, so a load after it does not.
+            meta = self.buckets[home].meta.load(Ordering::Acquire);
+        }
+        if overflow(meta) == 0 {
+            return Ok(None);
         }
         #[cfg(test)]
         if let Some(between) = BETWEEN_BUCKETS.take() {
@@ -141,10 +150,11 @@ impl<T> ShardView<'_, T> {
     }
 
     /// Finds the slot whose handle `matches` among `bucket`'s slots with
-    /// `tag`, and returns the meta word if it loaded it. The meta word,
-    /// with slots 8 and 9's tags and the overflow count, is acquired only
-    /// after slots 0 to 7 miss: a hit there waits on one acquiring load
-    /// before its handle's, not two.
+    /// `tag`, and returns the meta word if it loaded it, and whether it
+    /// passed over a slot whose tag that word gave. The meta word, with
+    /// slots 8 and 9's tags and the overflow count, is acquired only after
+    /// slots 0 to 7 miss: a hit there waits on one acquiring load before
+    /// its handle's, not two.
     #[allow(
         clippy::inline_always,
         reason = "out of line, its call passed the view and the found entry through memory"
@@ -155,20 +165,26 @@ impl<T> ShardView<'_, T> {
         bucket: usize,
         tag: u8,
         matches: &mut impl FnMut(Handle<T>) -> bool,
-    ) -> Result<(Option<Found<T>>, u64), Overflowed> {
+    ) -> Result<(Option<Found<T>>, u64, bool), Overflowed> {
         let current = &self.buckets[bucket];
         let pattern = BYTE_ONES * u64::from(tag);
         let tags = current.tags.load(Ordering::Acquire);
+        #[cfg(test)]
+        if let Some(after) = AFTER_TAGS_LOAD.take() {
+            after();
+        }
         let candidates = zero_tag_bytes(tags ^ pattern);
         if let Some(found) = self.find_among::<DECODE_OVERFLOW>(bucket, candidates, 0, matches)? {
-            return Ok((Some(found), 0));
+            return Ok((Some(found), 0, false));
         }
         let meta = current.meta.load(Ordering::Acquire);
+        #[cfg(test)]
+        if let Some(after) = AFTER_META_LOAD.take() {
+            after();
+        }
         let candidates = zero_tag_bytes(meta ^ pattern) & META_TAG_HIGH_BITS;
-        Ok((
-            self.find_among::<DECODE_OVERFLOW>(bucket, candidates, WORD_SLOTS, matches)?,
-            meta,
-        ))
+        let found = self.find_among::<DECODE_OVERFLOW>(bucket, candidates, WORD_SLOTS, matches)?;
+        Ok((found, meta, candidates != 0))
     }
 
     /// Finds the slot whose handle `matches` among `candidates`, tag-byte
