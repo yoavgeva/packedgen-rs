@@ -1,0 +1,21 @@
+[package]
+name = "packedgen-architecture-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Dependency, layering, size, and safety checks of the shipped crates"
+license = "MIT"
+repository = "https://github.com/yoavgeva/packedgen-rs"
+publish = false
+
+[dependencies]
+serde_json = "1.0"
+syn = { version = "2.0", features = ["full", "visit"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+
+[dev-dependencies]
+archunit = "=0.0.2"
+tempfile = "3"
+
+[lints]
+workspace = true

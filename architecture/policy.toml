@@ -1,0 +1,46 @@
+# The reviewed shape of the shipped crates. The architecture tests
+# (`cargo arch`) compare the workspace with this file; a change here is a
+# design change and needs the same review as one.
+schema = 1
+
+[limits]
+production_lines = 400
+test_lines = 600
+
+# The cache for any `K` and `V`. Its lock-free reads hand out references to
+# values of any type, which safe Rust can't express, so it holds `unsafe`,
+# in the modules below and nowhere else.
+[packages.packedgen]
+path = "."
+normal = ["foldhash", "parking_lot"]
+dev = ["loom", "stats_alloc"]
+unsafe_modules = ["sharded_arena", "sharded_cache"]
+forbidden_paths = ["std::fs", "std::net", "std::env"]
+layers = [
+    { name = "thread_index", files = "src/thread_index.rs", uses = [] },
+    { name = "epoch_protocol", files = "src/direct_epoch_protocol.rs", uses = [] },
+    { name = "arena", files = "src/sharded_arena*/**", uses = ["thread_index", "epoch_protocol"] },
+    { name = "cache", files = "src/sharded_cache*/**", uses = ["thread_index", "arena"] },
+]
+
+# The cache for byte keys and values: safe code only, no clock (the host
+# passes the time), no threads, and no process-wide state, so a host such as
+# a native extension can own many of them.
+[packages.packedgen-bytes]
+path = "crates/bytes"
+normal = ["bytemuck", "foldhash", "parking_lot"]
+dev = []
+unsafe_modules = []
+forbidden_paths = [
+    "std::env", "std::fs", "std::net", "std::process", "std::thread", "std::time",
+]
+mutable_statics = false
+layers = []
+
+[packages.packedgen-architecture-tests]
+path = "crates/architecture-tests"
+normal = ["serde_json", "syn", "toml"]
+dev = ["archunit", "tempfile"]
+unsafe_modules = []
+forbidden_paths = []
+layers = []

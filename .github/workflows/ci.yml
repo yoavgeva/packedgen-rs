@@ -105,6 +105,25 @@ jobs:
           RUSTFLAGS: -C target-cpu=native
         run: cargo test -p packedgen-research --benches --all-features
 
+  strict:
+    name: Strict lints and architecture
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: strict
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+          fallback: none
+      - name: Lints, panic ratchet, architecture, docs, and dependencies
+        run: scripts/check.sh
+
   lint:
     name: Lints, audit, and packaging
     runs-on: ubuntu-latest

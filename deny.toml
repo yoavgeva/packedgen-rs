@@ -1,0 +1,43 @@
+# Supply-chain rules of ferricstore2, for the crates that ship. The
+# unpublished research crates compare against many other caches, so their
+# dependencies are left out.
+[graph]
+all-features = false
+no-default-features = false
+exclude = ["packedgen-research", "packedgen-opthash"]
+
+[advisories]
+db-path = ".tools/advisory-dbs"
+db-urls = ["https://github.com/RustSec/advisory-db"]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+unused-ignored-advisory = "deny"
+
+[licenses]
+include-dev = true
+include-build = true
+confidence-threshold = 0.93
+allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Zlib"]
+unused-allowed-license = "warn"
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+multiple-versions-include-dev = true
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+skip = [
+    { crate = "syn@2.0.119", reason = "Tooling only: archunit 0.0.2 and the architecture tests use syn 2; current serde and ICU derives use syn 3. Re-review on updates." },
+    { crate = "thiserror@1.0.69", reason = "Tooling only: archunit 0.0.2 -> cargo_metadata 0.20.0 -> cargo-util-schemas 0.2.0 requires thiserror 1. Re-review on updates." },
+    { crate = "thiserror-impl@1.0.69", reason = "The derive of thiserror 1.0.69, above." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
