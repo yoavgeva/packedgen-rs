@@ -242,11 +242,11 @@ fn retain_supersedes_every_load() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn replace_supersedes_the_load_of_a_key_a_stalled_read_revived() -> TestResult {
-    let cache = ShardedCacheBuilder::new(100)
-        .time_to_idle(HOUR)
-        .build::<u64, u64>();
+/// Leaves key 1 with a live value, 10, and a load in progress, whose guard it
+/// returns. `cache` is new, with a time to idle of an hour.
+fn revive_a_loading_key(
+    cache: &ShardedCache<u64, u64>,
+) -> Result<PlaceholderGuard<'_, u64, u64>, &'static str> {
     cache.insert(1, 10);
     // A read finds the entry live and reads the clock, then stalls before
     // it moves the deadline to an hour from then.
@@ -259,16 +259,36 @@ fn replace_supersedes_the_load_of_a_key_a_stalled_read_revived() -> TestResult {
     let idle_until = cache.deadline(HOUR);
     // Meanwhile the entry expires, and a caller loads the key.
     cache.advance_clock(2 * MINUTE);
-    let stale = miss(&cache, 1)?;
+    let load = miss(cache, 1)?;
     entry.extend_deadline(idle_until, read_at);
     assert_eq!(
         cache.peek(&1),
         Some(10),
         "the stalled read revives the entry"
     );
+    Ok(load)
+}
+
+#[test]
+fn replace_supersedes_the_load_of_a_key_a_stalled_read_revived() -> TestResult {
+    let cache = ShardedCacheBuilder::new(100).time_to_idle(HOUR).build();
+    let stale = revive_a_loading_key(&cache)?;
     assert_eq!(cache.replace(1, 11), Ok(()));
     assert!(!stale.insert(9), "a load the replacement superseded");
     assert_eq!(cache.get(&1), Some(11));
+    assert!(cache.flights.iter().all(|lane| lane.0.lock().is_empty()));
+    Ok(())
+}
+
+#[test]
+fn remove_if_supersedes_the_load_of_a_key_whose_value_it_leaves() -> TestResult {
+    // The predicate would accept the value still loading, but is offered the
+    // one it leaves.
+    let cache = ShardedCacheBuilder::new(100).time_to_idle(HOUR).build();
+    let stale = revive_a_loading_key(&cache)?;
+    assert!(!cache.remove_if(&1, |value| *value == 9));
+    assert!(!stale.insert(9), "a load the removal superseded");
+    assert_eq!(cache.get(&1), Some(10));
     assert!(cache.flights.iter().all(|lane| lane.0.lock().is_empty()));
     Ok(())
 }
