@@ -51,6 +51,7 @@ stats_alloc = { version = "0.1.10", features = ["nightly"] }
 loom = "0.7.2"
 quick_cache = "=0.7.0"
 packedgen = { path = "../.." }
+packedgen-bytes = { path = "../bytes" }
 
 [[example]]
 name = "phast_frozen_probe"

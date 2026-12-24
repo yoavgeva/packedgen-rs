@@ -6,7 +6,8 @@
 //! `file:PATH` (one key per line), or `arc:PATH` (an ARC-paper `.lis` trace,
 //! whose `START COUNT ...` lines each read `COUNT` consecutive blocks). For
 //! file traces, `OPERATIONS` of zero replays the whole file. POLICY defaults to every policy: `packed`, `packed-doorkeeper`,
-//! `packed-adaptive`, `packed-tiered`, `sharded` (`ShardedCache`), `quick`,
+//! `packed-adaptive`, `packed-tiered`, `sharded` (`ShardedCache`), `bytes`
+//! (`packedgen-bytes`' `ByteCache`), `quick`,
 //! `quick-sync` (`QuickCache`'s sharded cache), `lru`, `opt`, and the reference
 //! models `model-clock`, `model-s3clock`, `model-s3fifo`, `model-quick`
 //! (`QuickCache` 0.7's policy), and `model-tinylfu` (W-TinyLFU). One CSV row is
@@ -32,6 +33,7 @@ use std::hash::{BuildHasherDefault, DefaultHasher};
 use std::ops::Range;
 
 use packedgen::{ShardedCache, ShardedCacheBuilder};
+use packedgen_bytes::{ByteCache, ByteCacheBuilder, Options};
 use packedgen_research::{CacheConfig, DirectCacheGuard, DirectPackedCache};
 use quick_cache::Weighter;
 use quick_cache::unsync::{Cache as QuickCache, DefaultLifecycle};
@@ -42,12 +44,13 @@ const CHARGE: u64 = 32 + VALUE_BYTES;
 const REFRESH_INTERVAL: usize = 512;
 const MAINTENANCE_INTERVAL: usize = 4096;
 const OCCUPANCY_STRIDE: usize = 64;
-const ALL_POLICIES: [&str; 14] = [
+const ALL_POLICIES: [&str; 15] = [
     "packed",
     "packed-doorkeeper",
     "packed-adaptive",
     "packed-tiered",
     "sharded",
+    "bytes",
     "quick",
     "quick-sync",
     "lru",
@@ -1245,8 +1248,63 @@ impl Session for ClockModel {
     }
 }
 
+struct ByteSession(ByteCache);
+
+impl ByteSession {
+    /// A `ByteCache` with memory for `entries` records of this trace: it is
+    /// sized in bytes, so grow the budget until that many stay.
+    fn new(entries: usize) -> Self {
+        let mut memory = entries * 56;
+        loop {
+            let cache = Self::with_memory(memory);
+            for id in 0..u64::try_from(entries * 3).expect("entries fit u64") {
+                cache
+                    .0
+                    .insert(&key(!id), &id.to_le_bytes(), Options::default());
+            }
+            let resident = cache.resident();
+            if resident >= entries {
+                return Self::with_memory(memory);
+            }
+            memory += ((entries - resident) * 32).max(512);
+        }
+    }
+
+    fn with_memory(memory: usize) -> Self {
+        let builder = ByteCacheBuilder::new(memory).average_entry(36);
+        Self(builder.largest_entry(256).build().expect("memory"))
+    }
+}
+
+impl Session for ByteSession {
+    fn read(&mut self, id: u64) -> bool {
+        let mut value = Vec::with_capacity(8);
+        let hit = self.0.get(&key(id), 0, &mut value).is_hit();
+        if hit {
+            assert_eq!(
+                value,
+                id.to_le_bytes(),
+                "cache returned another key's value"
+            );
+        } else {
+            self.write(id);
+        }
+        hit
+    }
+
+    fn write(&mut self, id: u64) {
+        self.0
+            .insert(&key(id), &id.to_le_bytes(), Options::default());
+    }
+
+    fn resident(&self) -> usize {
+        self.0.len()
+    }
+}
+
 fn run_policy(policy: &str, trace: &Trace, entries: usize) -> Outcome {
     match policy {
+        "bytes" => replay(trace, &mut ByteSession::new(entries)),
         "quick" => run_quick(trace, entries),
         "quick-sync" => replay(
             trace,

@@ -101,7 +101,13 @@ fn lint_exceptions_need_a_reviewed_lint_and_a_reason() -> CheckResult<()> {
         findings("safe", "src/a.rs", reasoned)?,
         Vec::<String>::new()
     );
-    Ok(())
+    // A test that builds source files again may use only a part of them.
+    let unused = "#![allow(dead_code, reason = \"uses a part of the sources\")]\nfn f() {}";
+    assert_eq!(
+        findings("safe", "tests/a.rs", unused)?,
+        Vec::<String>::new()
+    );
+    caught("safe", "src/a.rs", unused, word)
 }
 
 #[test]
@@ -152,7 +158,7 @@ fn redirected_modules_and_archunit_directives_are_caught() -> CheckResult<()> {
     caught(
         "safe",
         "src/a.rs",
-        "// archunit: ignore\nfn f() {}",
+        &format!("{} ignore\nfn f() {{}}", crate::source::DIRECTIVE),
         "archunit directives",
     )
 }

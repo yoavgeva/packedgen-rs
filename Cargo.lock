@@ -1111,6 +1111,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "foldhash",
+ "loom",
  "parking_lot",
 ]
 
@@ -1138,6 +1139,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "loom",
  "packedgen",
+ "packedgen-bytes",
  "packedgen-opthash",
  "papaya",
  "parking_lot",

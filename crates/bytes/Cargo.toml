@@ -6,12 +6,16 @@ rust-version = "1.88"
 description = "A concurrent cache for byte keys and values: lock-free reads, S3-FIFO eviction, safe code only"
 license = "MIT"
 repository = "https://github.com/yoavgeva/packedgen-rs"
+readme = "README.md"
 publish = false
 
 [dependencies]
 bytemuck = { version = "1.25", features = ["extern_crate_alloc", "zeroable_atomics"] }
 foldhash = "0.2.0"
 parking_lot = "0.12"
+
+[dev-dependencies]
+loom = "0.7.2"
 
 [lints]
 workspace = true
