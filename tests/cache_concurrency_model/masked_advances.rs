@@ -6,7 +6,7 @@ use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::direct_epoch_protocol::{
     EPOCHS, enter_epoch, leave_epoch, plan_epoch_advance, reclaim_at,
 };
-use crate::{ABSENT, NO_RETIRED_EPOCH, OLD, join, model_bounded, spawn_on};
+use crate::{ABSENT, NO_RETIRED_EPOCH, OLD, Owned, join, model_bounded, spawn_on};
 
 /// Reader shards per masked model: the writer's and the reader's.
 const MODEL_SHARDS: usize = 2;
@@ -16,7 +16,7 @@ const MODEL_SHARDS: usize = 2;
 /// its first pin, and an advance reads the mask after the generation with a
 /// zero-delta read-modify-write.
 struct MaskedTokenModel {
-    generation: AtomicUsize,
+    generation: Owned,
     readers: [[AtomicUsize; MODEL_SHARDS]; EPOCHS],
     shards: AtomicUsize,
     index: AtomicUsize,
@@ -27,7 +27,7 @@ struct MaskedTokenModel {
 impl MaskedTokenModel {
     fn new() -> Self {
         Self {
-            generation: AtomicUsize::new(0),
+            generation: Owned::new(0),
             readers: std::array::from_fn(|_| std::array::from_fn(|_| AtomicUsize::new(0))),
             shards: AtomicUsize::new(0),
             index: AtomicUsize::new(OLD),
@@ -73,21 +73,12 @@ impl MaskedTokenModel {
         }) else {
             return;
         };
-        assert_eq!(
-            self.generation.compare_exchange(
-                generation,
-                advance.next_generation,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ),
-            Ok(generation),
-            "the modeled advances are serialized"
-        );
+        self.generation.replace(advance.next_generation);
     }
 
     fn reclaim_if_due(&self) {
         let due = self.due.load(Ordering::Acquire);
-        if due != NO_RETIRED_EPOCH && self.generation.load(Ordering::SeqCst) >= due {
+        if due != NO_RETIRED_EPOCH && self.generation.own() >= due {
             self.old_alive.store(false, Ordering::SeqCst);
         }
     }
@@ -119,7 +110,7 @@ fn model_masked_reclamation(claimed: fn(&MaskedTokenModel) -> usize) {
             state.leave(epoch, 0);
         });
         for _ in 0..EPOCHS {
-            let generation = state.generation.load(Ordering::SeqCst);
+            let generation = state.generation.own();
             state.advance(generation, claimed(&state));
             state.reclaim_if_due();
         }

@@ -7,13 +7,15 @@ use loom::sync::{Arc, Mutex};
 use crate::direct_epoch_protocol::{
     EPOCHS, enter_epoch, leave_epoch, next_epoch_token, plan_epoch_advance, reclaim_at,
 };
-use crate::{ABSENT, Handshake, NO_RETIRED_EPOCH, OLD, join, model_bounded, spawn_on, wait_until};
+use crate::{
+    ABSENT, Handshake, NO_RETIRED_EPOCH, OLD, Owned, join, model_bounded, spawn_on, wait_until,
+};
 
 /// `ShardedCache`'s reclamation: a writer pinned before unpublishing a slot
 /// tags it with the generation token read afterwards, and any thread may
 /// free it once the generation reaches the slot's due token.
 struct TokenModel {
-    generation: AtomicUsize,
+    generation: Owned,
     readers: [AtomicUsize; EPOCHS],
     advancing: Mutex<()>,
     index: AtomicUsize,
@@ -24,7 +26,7 @@ struct TokenModel {
 impl TokenModel {
     fn new() -> Self {
         Self {
-            generation: AtomicUsize::new(0),
+            generation: Owned::new(0),
             readers: std::array::from_fn(|_| AtomicUsize::new(0)),
             advancing: Mutex::new(()),
             index: AtomicUsize::new(OLD),
@@ -76,27 +78,18 @@ impl TokenModel {
         let Ok(_advancing) = self.advancing.try_lock() else {
             return;
         };
-        let generation = self.generation.load(Ordering::SeqCst);
+        let generation = self.generation.own();
         let Some(advance) = plan_epoch_advance(generation, |epoch| {
             self.readers[epoch].fetch_add(0, Ordering::SeqCst) == 0
         }) else {
             return;
         };
-        assert_eq!(
-            self.generation.compare_exchange(
-                generation,
-                advance.next_generation,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ),
-            Ok(generation),
-            "the modeled advances are serialized"
-        );
+        self.generation.replace(advance.next_generation);
     }
 
     fn reclaim_if_due(&self) {
         let due = self.due.load(Ordering::Acquire);
-        if due != NO_RETIRED_EPOCH && self.generation.load(Ordering::SeqCst) >= due {
+        if due != NO_RETIRED_EPOCH && self.generation.own() >= due {
             self.old_alive.store(false, Ordering::SeqCst);
         }
     }

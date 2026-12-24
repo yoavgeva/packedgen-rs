@@ -14,7 +14,7 @@ mod cache_concurrency_model {
 
 use std::sync::PoisonError;
 
-use loom::sync::atomic::{AtomicBool, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use loom::sync::{Arc, Mutex, MutexGuard};
 use loom::thread::{self, JoinHandle};
 
@@ -32,6 +32,53 @@ fn model_bounded(model: impl Fn() + Send + Sync + 'static) {
         builder.preemption_bound = Some(3);
     }
     builder.check(model);
+}
+
+/// An atomic that one modeled thread at a time changes, as production's
+/// generation and announcement words are.
+///
+/// Loom tries another order of two accesses only if the first is the last one
+/// that the atomic has seen. The thread that changes it reads it first, and
+/// that read would hide another thread's from Loom. So it reads its own value
+/// with `own`, from a copy that Loom doesn't watch.
+struct Owned {
+    modeled: AtomicUsize,
+    latest: std::sync::atomic::AtomicUsize,
+}
+
+impl Owned {
+    fn new(value: usize) -> Self {
+        Self {
+            modeled: AtomicUsize::new(value),
+            latest: std::sync::atomic::AtomicUsize::new(value),
+        }
+    }
+
+    /// The value, for the thread that changes it.
+    fn own(&self) -> usize {
+        self.latest.load(Ordering::Relaxed)
+    }
+
+    fn load(&self, ordering: Ordering) -> usize {
+        self.modeled.load(ordering)
+    }
+
+    fn store(&self, value: usize, ordering: Ordering) {
+        self.modeled.store(value, ordering);
+        self.latest.store(value, Ordering::Relaxed);
+    }
+
+    /// Replaces the thread's own value, as an advance does.
+    fn replace(&self, value: usize) {
+        let own = self.own();
+        assert_eq!(
+            self.modeled
+                .compare_exchange(own, value, Ordering::SeqCst, Ordering::SeqCst),
+            Ok(own),
+            "the modeled changes are serialized"
+        );
+        self.latest.store(value, Ordering::Relaxed);
+    }
 }
 
 /// Starts a modeled thread that runs `body` on a share of `state`.
