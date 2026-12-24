@@ -181,14 +181,29 @@ sanitizers() {
     cargo +nightly test --target "$target" -p packedgen --test sharded_cache_every_operation
   RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" \
     cargo +nightly test -Zbuild-std --target "$target" -p packedgen --test sharded_cache_every_operation
+  # The threaded tests. A test that moves away must not leave a filter that
+  # matches nothing, which libtest reports as a success.
+  local raced=(
+    sharded_cache::tests::races::
+    sharded_cache::tests::resize::racing
+    sharded_cache::tests::loading::
+    sharded_cache::tests::async_loading::
+    sharded_cache::tests::reclamation::
+    sharded_cache::tests::supersede::loads_racing
+    sharded_cache::tests::placeholder::callers_wait
+    sharded_cache::model_check::owners::
+  )
+  local tests filter
+  tests="$(RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" cargo +nightly test -Zbuild-std --target "$target" \
+    -p packedgen --lib -- --list)"
+  for filter in "${raced[@]}"; do
+    if ! grep -Fq -- "$filter" <<<"$tests"; then
+      printf 'no test matches the filter %s\n' "$filter" >&2
+      return 1
+    fi
+  done
   RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" \
-    cargo +nightly test -Zbuild-std --target "$target" -p packedgen --lib -- \
-    sharded_cache::tests::racing sharded_cache::tests::concurrent \
-    sharded_cache::tests::get_or_insert_with sharded_cache::tests::a_failed \
-    sharded_cache::tests::a_thread_that_exits sharded_cache::tests::dropping_a_cache \
-    sharded_cache::tests::other_writers_drain sharded_cache::tests::loads_racing \
-    sharded_cache::tests::async_and_blocking sharded_cache::tests::callers_wait \
-    sharded_cache::model_check::owners_racing
+    cargo +nightly test -Zbuild-std --target "$target" -p packedgen --lib -- "${raced[@]}"
 }
 
 memory_soak() {
