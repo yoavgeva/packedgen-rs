@@ -10,7 +10,7 @@ use crate::direct_epoch_protocol::{
     enter_epoch, epoch_slot, eviction_outcome, held_announcers, leave_announcement, leave_epoch,
     plan_epoch_advance, reclaim_at, reuse_announcement,
 };
-use crate::{ABSENT, NO_RETIRED_EPOCH, OLD, join, lock, model_bounded, spawn_on};
+use crate::{ABSENT, NO_RETIRED_EPOCH, OLD, Owned, join, lock, model_bounded, spawn_on};
 
 /// `ShardedCache`'s parked announcements, with one announcing reader. Its
 /// pins reuse a parked epoch behind a light fence; an advance that the
@@ -25,11 +25,11 @@ use crate::{ABSENT, NO_RETIRED_EPOCH, OLD, join, lock, model_bounded, spawn_on};
 /// fence or follows it, the outcomes of a barrier before the reuse's store
 /// or after its loads. A barrier between them only adds ordering.
 struct AnnouncedModel {
-    generation: AtomicUsize,
+    generation: Owned,
     /// The writer pins through a shared counter, as production threads
     /// without an announcer slot do.
     counters: [AtomicUsize; EPOCHS],
-    word: AtomicUsize,
+    word: Owned,
     evicted: AtomicUsize,
     index: AtomicUsize,
     old_alive: AtomicBool,
@@ -42,9 +42,9 @@ struct AnnouncedModel {
 impl AnnouncedModel {
     fn new(generation: usize, word: usize, light_fence: bool, heavy_fence: bool) -> Self {
         Self {
-            generation: AtomicUsize::new(generation),
+            generation: Owned::new(generation),
             counters: std::array::from_fn(|_| AtomicUsize::new(0)),
-            word: AtomicUsize::new(word),
+            word: Owned::new(word),
             evicted: AtomicUsize::new(0),
             index: AtomicUsize::new(OLD),
             old_alive: AtomicBool::new(true),
@@ -58,7 +58,7 @@ impl AnnouncedModel {
     fn pin(&self) {
         let barrier = self.light_fence.then(|| lock(&self.barrier));
         let reused = reuse_announcement(
-            self.word.load(Ordering::Relaxed),
+            self.word.own(),
             |word| self.word.store(word, Ordering::Relaxed),
             || {},
             || self.evicted.load(Ordering::Relaxed),
@@ -77,7 +77,7 @@ impl AnnouncedModel {
     }
 
     fn unpin(&self) {
-        let word = leave_announcement(self.word.load(Ordering::Relaxed));
+        let word = leave_announcement(self.word.own());
         self.word.store(word, Ordering::Release);
     }
 
@@ -110,7 +110,7 @@ impl AnnouncedModel {
 
     /// As `Epochs::try_advance` for the one announcement.
     fn advance(&self) {
-        let generation = self.generation.load(Ordering::SeqCst);
+        let generation = self.generation.own();
         fence(Ordering::SeqCst);
         let mut evict = false;
         let Some(advance) = plan_epoch_advance(generation, |epoch| {
@@ -143,21 +143,12 @@ impl AnnouncedModel {
                 Eviction::Announced => {}
             }
         }
-        assert_eq!(
-            self.generation.compare_exchange(
-                generation,
-                advance.next_generation,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ),
-            Ok(generation),
-            "the modeled advances are serialized"
-        );
+        self.generation.replace(advance.next_generation);
     }
 
     fn reclaim_if_due(&self) {
         let due = self.due.load(Ordering::Acquire);
-        if due != NO_RETIRED_EPOCH && self.generation.load(Ordering::SeqCst) >= due {
+        if due != NO_RETIRED_EPOCH && self.generation.own() >= due {
             self.old_alive.store(false, Ordering::SeqCst);
         }
     }
@@ -223,7 +214,7 @@ fn an_eviction_never_covers_the_announcement_made_after_it() {
         });
         state.advance();
         state.index.swap(ABSENT, Ordering::AcqRel);
-        let tag = state.generation.load(Ordering::SeqCst);
+        let tag = state.generation.own();
         state.due.store(reclaim_at(tag), Ordering::Release);
         for _ in 0..EPOCHS {
             state.advance();
