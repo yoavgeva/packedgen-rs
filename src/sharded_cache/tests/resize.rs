@@ -129,6 +129,91 @@ fn resizing_while_other_threads_write_and_read_keeps_the_last_limit() {
     assert!(cache.len() <= 300);
 }
 
+type Action = Box<dyn FnOnce() + Send>;
+
+/// A listener that runs its action at the first removal it hears.
+#[derive(Clone, Default)]
+struct ActsOnce(Arc<Mutex<Option<Action>>>);
+
+impl RemovalListener<u64, u64> for ActsOnce {
+    fn on_removal(&self, _: &u64, _: &u64, _: RemovalCause) {
+        let action = self.0.lock().take();
+        if let Some(action) = action {
+            action();
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "waits on a clock that Miri runs slowly")]
+fn a_listener_may_resize_the_cache_that_a_resize_evicts_from() -> TestResult {
+    for by_weight in [false, true] {
+        let listener = ActsOnce::default();
+        let cache = Arc::new(
+            ShardedCacheBuilder::new(400)
+                .shards(4)
+                .removal_listener(listener.clone())
+                .build(),
+        );
+        for key in 0..400 {
+            cache.insert(key, key);
+        }
+        let resized = Arc::clone(&cache);
+        *listener.0.lock() = Some(Box::new(move || {
+            if by_weight {
+                resized.set_max_weight(100);
+            } else {
+                resized.set_capacity(100);
+            }
+        }));
+        // On a thread of its own, so a deadlock fails the test.
+        let (done, finished) = std::sync::mpsc::channel();
+        let resized = Arc::clone(&cache);
+        thread::spawn(move || done.send(resized.set_capacity(200)));
+        let set = finished
+            .recv_timeout(Duration::from_secs(20))
+            .map_err(|_| "a resize from the listener deadlocks")?;
+        assert_eq!(set, 200);
+        assert!(listener.0.lock().is_none(), "the listener resized");
+        // The listener's call came last.
+        assert_eq!(cache.capacity(), if by_weight { 200 } else { 100 });
+        assert_eq!(cache.max_weight(), if by_weight { 100 } else { u64::MAX });
+        assert!(cache.len() <= 100, "{} entries", cache.len());
+        for key in 1_000..2_000 {
+            cache.insert(key, key);
+        }
+        assert!(cache.len() <= 100, "{} entries", cache.len());
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "parking_lot's futex wait fails Miri's variadic check")]
+fn racing_resizes_leave_every_shard_its_share_of_the_last_limits() {
+    let cache = ShardedCacheBuilder::new(1_000)
+        .max_weight(1_000)
+        .shards(8)
+        .build::<u64, u64>();
+    for round in 0..200_u64 {
+        thread::scope(|scope| {
+            for thread in 0..2 {
+                let cache = &cache;
+                scope.spawn(move || cache.set_capacity(100 + thread * 300));
+                scope.spawn(move || cache.set_max_weight(100 + thread as u64 * 300));
+            }
+            for key in 0..200 {
+                cache.insert(round << 32 | key, key);
+            }
+        });
+        for (index, shard) in cache.shards.iter().enumerate() {
+            let limits = &shard.limits;
+            assert_eq!(limits.capacity(), share(cache.capacity(), 8, index));
+            assert_eq!(limits.weight(), weight_share(cache.max_weight(), 8, index));
+            assert!(shard.lock().len() <= limits.capacity());
+        }
+    }
+}
+
 #[test]
 fn a_capacity_reserve_costs_its_table_alone() {
     let (built, reserve) = (100, 1_000);

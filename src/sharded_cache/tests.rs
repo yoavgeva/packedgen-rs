@@ -54,7 +54,7 @@ use super::filters::{
 use super::insert_many::INSERT_MANY_CHUNK;
 use super::main_queue::MainQueue;
 use super::probes::*;
-use super::shard::Shard;
+use super::shard::{Shard, share, weight_share};
 use super::sketch::{
     FrequencySketch, SKETCH_AGING_PER_ENTRY, SKETCH_COUNTERS_PER_ENTRY, SketchLine,
 };

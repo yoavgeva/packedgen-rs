@@ -89,6 +89,9 @@ pub(super) struct ShardLimits {
     /// so it sits on this line, which inserts read anyway and which
     /// changes only as a resize or a load starts or ends.
     loads: AtomicUsize,
+    /// Which resize these limits come from: the count of resizes when it
+    /// set them. A resize leaves alone a shard that has a later one's.
+    resize: AtomicU64,
 }
 
 impl ShardLimits {
@@ -98,6 +101,7 @@ impl ShardLimits {
             weight: AtomicU64::new(weight),
             probation_max: AtomicUsize::new(0),
             loads: AtomicUsize::new(0),
+            resize: AtomicU64::new(0),
         };
         limits.set_capacity(capacity);
         limits
@@ -127,6 +131,16 @@ impl ShardLimits {
     /// Requires the shard lock.
     pub(super) fn set_loads(&self, loads: usize) {
         self.loads.store(loads, Ordering::Relaxed);
+    }
+
+    /// Notes that `resize` sets the limits, unless a later resize has.
+    /// Returns whether it does. Requires the shard lock.
+    pub(super) fn take_from(&self, resize: u64) -> bool {
+        let takes = resize > self.resize.load(Ordering::Relaxed);
+        if takes {
+            self.resize.store(resize, Ordering::Relaxed);
+        }
+        takes
     }
 
     pub(super) fn set_capacity(&self, capacity: usize) {

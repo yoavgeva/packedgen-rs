@@ -337,7 +337,7 @@ impl<W, S, L> ShardedCacheBuilder<W, S, L> {
             capacity: AtomicUsize::new(max_entries),
             max_capacity: reserve,
             max_weight: AtomicU64::new(max_weight),
-            resizing: Mutex::new(()),
+            resizes: Mutex::new(0),
             #[cfg(test)]
             clock_skew_nanos: AtomicU64::new(0),
         }

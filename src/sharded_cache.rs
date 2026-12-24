@@ -138,9 +138,9 @@ pub struct ShardedCache<K, V, W = UnitWeighter, S = DefaultHashBuilder, L = NoLi
     /// The most `set_capacity` allows; tables are sized for it.
     max_capacity: usize,
     max_weight: AtomicU64,
-    /// Held by `set_capacity` and `set_max_weight`, so each leaves every
-    /// shard with its own shares.
-    resizing: Mutex<()>,
+    /// How many times the limits were set. A setter holds it only while it
+    /// changes them, never while a listener runs.
+    resizes: Mutex<u64>,
     #[cfg(test)]
     clock_skew_nanos: AtomicU64,
 }
