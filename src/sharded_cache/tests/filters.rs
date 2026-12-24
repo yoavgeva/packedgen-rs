@@ -86,7 +86,7 @@ fn a_keys_ghost_words_fill_one_cache_line() {
 }
 
 #[test]
-fn a_key_back_within_the_ghosts_current_generation_grows_probation() {
+fn a_key_back_within_the_ghosts_current_generation_grows_probation() -> TestResult {
     // One 1,024-entry shard, whose ghost generations hold 64 keys each.
     let cache = ShardedCacheBuilder::new(1_024)
         .shards(1)
@@ -101,7 +101,7 @@ fn a_key_back_within_the_ghosts_current_generation_grows_probation() {
     cache.insert(key, key);
     let evicted = (0..key)
         .find(|old| !cache.contains_key(old))
-        .expect("a full shard evicts");
+        .ok_or("a full shard evicts")?;
     // Forty more evictions keep it within that generation.
     for _ in 0..40 {
         key += 1;
@@ -110,4 +110,5 @@ fn a_key_back_within_the_ghosts_current_generation_grows_probation() {
     let before = target();
     cache.insert(evicted, evicted);
     assert_eq!(target(), before + PROBATION_GROWTH);
+    Ok(())
 }

@@ -11,13 +11,15 @@ fn stats_count_hits_misses_evictions_and_expirations() {
     for key in 0..64 {
         cache.insert(key, key);
     }
-    let _ = (cache.get(&0), cache.get(&1), cache.get(&1_000));
-    let _ = (
-        cache.pin().get(&2).copied(),
-        cache.pin().get(&2_000).copied(),
+    assert_eq!(
+        [0, 1, 1_000].map(|key| cache.get(&key)),
+        [Some(0), Some(1), None]
     );
-    let _ = (cache.peek(&3), cache.peek(&3_000), cache.contains_key(&4));
-    cache.get_or_insert_with(&5, || unreachable!("key 5 is cached"));
+    assert_eq!(cache.pin().get(&2), Some(&2));
+    assert_eq!(cache.pin().get(&2_000), None);
+    assert_eq!([3, 3_000].map(|key| cache.peek(&key)), [Some(3), None]);
+    assert!(cache.contains_key(&4));
+    assert_eq!(cache.get_or_insert_with(&5, || 6), 5, "key 5 is cached");
     cache.get_or_insert_with(&3_001, || 1);
     for key in 64..96 {
         cache.insert(key, key);
@@ -125,7 +127,9 @@ fn a_panicking_listener_still_drops_removed_values() {
     {
         let cache = ShardedCacheBuilder::new(64)
             .shards(1)
-            .removal_listener(|_: &u64, _: &Counted, _| panic!("listener"))
+            .removal_listener(|_: &u64, _: &Counted, _| {
+                std::panic::resume_unwind(Box::new("listener"))
+            })
             .build::<u64, Counted>();
         for key in 0..64 {
             cache.insert(key, Counted(Arc::clone(&dropped)));

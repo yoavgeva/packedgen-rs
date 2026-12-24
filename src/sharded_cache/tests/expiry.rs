@@ -48,10 +48,12 @@ fn reads_keep_an_entry_for_its_time_to_idle_and_peeks_do_not() {
 #[test]
 #[should_panic(expected = "a time to live or a time to idle")]
 fn a_cache_expires_after_a_time_to_live_or_a_time_to_idle_not_both() {
-    let _ = ShardedCacheBuilder::new(100)
-        .time_to_live(HOUR)
-        .time_to_idle(HOUR)
-        .build::<u64, u64>();
+    drop(
+        ShardedCacheBuilder::new(100)
+            .time_to_live(HOUR)
+            .time_to_idle(HOUR)
+            .build::<u64, u64>(),
+    );
 }
 
 #[test]

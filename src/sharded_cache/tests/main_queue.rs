@@ -30,6 +30,24 @@ fn main_queue_cleanup_examines_a_bounded_chunk_per_write() {
     );
 }
 
+/// Compacts the model as the queue does, `budget` records from `cursor`.
+fn compact(model: &mut VecDeque<u32>, cursor: &mut usize, budget: usize) {
+    for _ in 0..budget {
+        if model.is_empty() {
+            break;
+        }
+        if model[*cursor].is_multiple_of(3) {
+            model.remove(*cursor);
+        } else {
+            *cursor += 1;
+        }
+        if *cursor == model.len() {
+            *cursor = 0;
+            break;
+        }
+    }
+}
+
 #[test]
 fn the_main_queue_matches_a_deque_around_its_ring() {
     // The model compacts by removing records where its walk stands.
@@ -49,20 +67,7 @@ fn the_main_queue_matches_a_deque_around_its_ring() {
             2 => {
                 let budget = (state >> 8) as usize % 4;
                 queue.compact(budget, |_| {}, |record| record % 3 != 0);
-                for _ in 0..budget {
-                    if model.is_empty() {
-                        break;
-                    }
-                    if model[cursor] % 3 == 0 {
-                        model.remove(cursor);
-                    } else {
-                        cursor += 1;
-                    }
-                    if cursor == model.len() {
-                        cursor = 0;
-                        break;
-                    }
-                }
+                compact(&mut model, &mut cursor, budget);
             }
             _ => {
                 assert_eq!(queue.pop_front(), model.pop_front());

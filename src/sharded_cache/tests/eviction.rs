@@ -46,11 +46,11 @@ fn unread_main_area_keys_leave_in_insertion_order() {
 }
 
 #[test]
-fn unread_probationary_keys_leave_before_read_ones() {
+fn unread_probationary_keys_leave_before_read_ones() -> TestResult {
     let capacity = 100 * CHURN_SCALE;
     // One shard: with several, a hash seed that loads one shard heavily
     // evicts during the first pass, which is not what this test probes.
-    let cache = ShardedCacheBuilder::new(usize::try_from(capacity).expect("a test capacity fits"))
+    let cache = ShardedCacheBuilder::new(usize::try_from(capacity)?)
         .shards(1)
         .build();
     for key in 0..capacity {
@@ -78,6 +78,7 @@ fn unread_probationary_keys_leave_before_read_ones() {
         "only {survivors} of {} read keys survived a scan",
         working_set.len()
     );
+    Ok(())
 }
 
 #[test]
@@ -212,7 +213,7 @@ fn an_insert_evicting_from_probation_places_its_key_once_and_looks_up_no_count()
     unsafe_code,
     reason = "reads the main area's front key through its published handle"
 )]
-fn main_area_evictions_leave_their_sketch_counts_for_the_next() {
+fn main_area_evictions_leave_their_sketch_counts_for_the_next() -> TestResult {
     // An insert after every probationary key was read moves them to the
     // main area and evicts from it.
     let cache = ShardedCacheBuilder::new(256).shards(1).build::<u64, u64>();
@@ -240,7 +241,7 @@ fn main_area_evictions_leave_their_sketch_counts_for_the_next() {
     let front = {
         let mut writer = shard.lock();
         let raw = loop {
-            let record = writer.main.front().expect("the main area holds keys");
+            let record = writer.main.front().ok_or("the main area holds keys")?;
             if let Some(slot) = shard.live_record(record) {
                 break shard.bucket(slot).handles[slot % SLOTS].load(Ordering::Relaxed);
             }
@@ -275,6 +276,7 @@ fn main_area_evictions_leave_their_sketch_counts_for_the_next() {
     assert_eq!(shard.state.sketch.estimate(read), count + 1);
     let expected = averaged - averaged / 16 + u32::from(shard.state.sketch.estimate(victim));
     assert_eq!(shard.lock().victim_counts, expected);
+    Ok(())
 }
 
 #[test]

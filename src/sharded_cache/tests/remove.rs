@@ -16,9 +16,13 @@ fn remove_if_decides_and_removes_under_one_lock() {
     );
     assert!(cache.remove_if(&1, |value| *value == 10));
     assert_eq!(cache.get(&1), None);
-    assert!(!cache.remove_if(&9, |_| unreachable!("an absent key is not offered")));
+    let offered = std::cell::Cell::new(false);
+    let offer = |_: &u64| offered.replace(true);
+    assert!(!cache.remove_if(&9, offer));
+    assert!(!offered.get(), "an absent key is not offered");
     cache.advance_clock(HOUR + MINUTE);
-    assert!(!cache.remove_if(&3, |_| unreachable!("an expired value is not offered")));
+    assert!(!cache.remove_if(&3, offer));
+    assert!(!offered.get(), "an expired value is not offered");
     assert!(!cache.contains_key(&3));
     assert_eq!(cache.len(), 1);
     assert_eq!(
@@ -58,7 +62,7 @@ fn drain_yields_live_entries_and_leaves_the_cache_empty() {
 }
 
 #[test]
-fn a_dropped_drain_stops_after_the_shard_it_reached() {
+fn a_dropped_drain_stops_after_the_shard_it_reached() -> TestResult {
     let heard = Arc::new(AtomicUsize::new(0));
     let cache = ShardedCacheBuilder::new(2_000)
         .shards(4)
@@ -74,7 +78,7 @@ fn a_dropped_drain_stops_after_the_shard_it_reached() {
     }
     let first_shard = cache.shards[0].writer.len.load(Ordering::Relaxed);
     let mut drain = cache.drain();
-    let first = drain.next().expect("a drained entry");
+    let first = drain.next().ok_or("the drain yields nothing")?;
     // The loop body may write: each shard is emptied under its lock and
     // its entries yielded after it is released. The key goes back to
     // the shard just emptied.
@@ -89,6 +93,7 @@ fn a_dropped_drain_stops_after_the_shard_it_reached() {
     assert_eq!(left, 400 - first_shard + 1, "only the first shard drained");
     assert_eq!(cache.drain().count(), left);
     assert!(cache.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -96,10 +101,10 @@ fn a_dropped_drain_stops_after_the_shard_it_reached() {
     unsafe_code,
     reason = "reads entries the table publishes under the test's pin"
 )]
-fn clear_removes_every_entry_and_the_cache_refills_cleanly() {
+fn clear_removes_every_entry_and_the_cache_refills_cleanly() -> TestResult {
     let value = Arc::new(());
     let capacity = 100 * CHURN_SCALE;
-    let cache = ShardedCacheBuilder::new(usize::try_from(capacity).expect("a test capacity fits"))
+    let cache = ShardedCacheBuilder::new(usize::try_from(capacity)?)
         .shards(2)
         .build::<u64, Arc<()>>();
     for key in 0..2 * capacity {
@@ -136,4 +141,5 @@ fn clear_removes_every_entry_and_the_cache_refills_cleanly() {
     drop(pin);
     drop(cache);
     assert_eq!(Arc::strong_count(&value), 1);
+    Ok(())
 }

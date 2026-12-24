@@ -30,6 +30,7 @@ mod supersede;
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::convert::Infallible;
+use std::error::Error;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -62,6 +63,9 @@ use super::{
     GuardResult, RemovalCause, RemovalListener, ShardedCache, ShardedCacheBuilder, UnitWeighter,
     Weighter,
 };
+
+/// What a test that can fail to set up returns.
+type TestResult = Result<(), Box<dyn Error>>;
 
 /// Interpreted and sanitized runs keep the same races, fewer of them.
 const STRESS_ROUNDS: u64 = if cfg!(miri) { 300 } else { 40_000 };
@@ -111,8 +115,8 @@ impl Hasher for IdentityHasher {
     fn finish(&self) -> u64 {
         self.0
     }
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("only `u64` keys");
+    fn write(&mut self, bytes: &[u8]) {
+        assert!(bytes.is_empty(), "only `u64` keys");
     }
     fn write_u64(&mut self, key: u64) {
         self.0 = key;
@@ -130,7 +134,7 @@ impl<K, V, W, S: BuildHasher, L> ShardedCache<K, V, W, S, L> {
     /// Moves this cache's expiry clock forward.
     fn advance_clock(&self, by: Duration) {
         self.clock_skew_nanos.fetch_add(
-            u64::try_from(by.as_nanos()).expect("test skews fit u64"),
+            u64::try_from(by.as_nanos()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
     }
@@ -146,7 +150,11 @@ fn is_marked(cache: &ShardedCache<u64, u64>, key: u64) -> bool {
 
 /// Waits until exactly `waiters` callers besides the leader wait on the
 /// load of `key`.
-fn wait_for_waiters(cache: &ShardedCache<u64, u64>, key: u64, waiters: usize) {
+fn wait_for_waiters(
+    cache: &ShardedCache<u64, u64>,
+    key: u64,
+    waiters: usize,
+) -> Result<(), String> {
     let lane = &cache.flights[cache.shard_index(cache.hash(&key))];
     for _ in 0..10_000 {
         let joined = lane
@@ -156,11 +164,11 @@ fn wait_for_waiters(cache: &ShardedCache<u64, u64>, key: u64, waiters: usize) {
             .find(|flight| flight.key == key)
             .map(|flight| Arc::strong_count(flight) - 2);
         if joined == Some(waiters) {
-            return;
+            return Ok(());
         }
         thread::sleep(Duration::from_millis(1));
     }
-    panic!("{waiters} callers never waited on key {key}");
+    Err(format!("{waiters} callers never waited on key {key}"))
 }
 
 /// Runs `future` on this thread, parking it while the future waits.

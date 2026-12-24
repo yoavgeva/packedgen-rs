@@ -31,17 +31,22 @@ impl BuildHasher for PinWatching {
     }
 }
 
-/// A hasher whose one-shot `hash_one` must not be called.
+/// A hasher that notes each call of its one-shot `hash_one`.
 #[derive(Clone, Default)]
 struct NoOneShot;
+
+thread_local! {
+    static HASHED_ONE_SHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 impl BuildHasher for NoOneShot {
     type Hasher = DefaultHasher;
     fn build_hasher(&self) -> DefaultHasher {
         DefaultHasher::new()
     }
-    fn hash_one<T: Hash>(&self, _: T) -> u64 {
-        panic!("the cache hashed through `hash_one`");
+    fn hash_one<T: Hash>(&self, key: T) -> u64 {
+        HASHED_ONE_SHOT.set(true);
+        BuildHasherDefault::<DefaultHasher>::default().hash_one(key)
     }
 }
 
@@ -67,6 +72,10 @@ fn operations_hash_keys_through_build_hasher() {
     for key in 10..1_000 {
         cache.insert(key, key);
     }
+    assert!(
+        !HASHED_ONE_SHOT.get(),
+        "the cache hashed through `hash_one`"
+    );
 }
 
 /// A deterministic hasher that counts the keys its thread hashes.

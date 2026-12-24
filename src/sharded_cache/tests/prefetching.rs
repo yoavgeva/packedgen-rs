@@ -40,7 +40,7 @@ fn probation_records_name_the_entries_evictions_prefetch() {
 }
 
 #[test]
-fn a_full_shards_insert_prefetches_the_lines_its_eviction_writes() {
+fn a_full_shards_insert_prefetches_the_lines_its_eviction_writes() -> TestResult {
     // One shard at its limit with every key unread, so the next insert
     // evicts the probation front: its bucket loses the handle, and the
     // ghost remembers its hash. The new key lands in its home bucket
@@ -71,10 +71,10 @@ fn a_full_shards_insert_prefetches_the_lines_its_eviction_writes() {
     let fresh = cache.hash(&5_000_u64);
     let (victim, lines) = {
         let writer = shard.lock();
-        let front = *writer.probation.front().expect("probation holds a key");
+        let front = *writer.probation.front().ok_or("probation holds a key")?;
         let slot = shard
             .live_record(front.record)
-            .expect("the front key is live");
+            .ok_or("the front key is live")?;
         let ghost = |hash: u64| writer.filters.ghost_line(hash) as usize;
         let sketch = |hash: u64| std::ptr::from_ref(shard.state.sketch.line(hash)) as usize;
         (
@@ -101,12 +101,13 @@ fn a_full_shards_insert_prefetches_the_lines_its_eviction_writes() {
         assert!(prefetched.contains(&line), "{name} was not prefetched");
     }
     assert!(shard.lock().filters.admit(u64::from(victim), usize::MAX));
+    Ok(())
 }
 
 /// The kernel's flags for the mapping that holds `address`.
 #[cfg(all(target_os = "linux", not(miri)))]
-fn mapping_flags(address: usize) -> Vec<String> {
-    let smaps = std::fs::read_to_string("/proc/self/smaps").expect("smaps is readable");
+fn mapping_flags(address: usize) -> Result<Vec<String>, Box<dyn Error>> {
+    let smaps = std::fs::read_to_string("/proc/self/smaps")?;
     let mut inside = false;
     for line in smaps.lines() {
         let first = line.split(' ').next().unwrap_or_default();
@@ -118,15 +119,15 @@ fn mapping_flags(address: usize) -> Vec<String> {
         {
             inside = (start..end).contains(&address);
         } else if inside && let Some(flags) = line.strip_prefix("VmFlags:") {
-            return flags.split_whitespace().map(str::to_owned).collect();
+            return Ok(flags.split_whitespace().map(str::to_owned).collect());
         }
     }
-    panic!("no mapping holds {address:#x}");
+    Err(format!("no mapping holds {address:#x}").into())
 }
 
 #[test]
 #[cfg(all(target_os = "linux", not(miri)))]
-fn large_tables_and_slab_regions_ask_linux_for_huge_pages() {
+fn large_tables_and_slab_regions_ask_linux_for_huge_pages() -> TestResult {
     // Hosts that enable transparent huge pages only where asked, the
     // default on many distributions, backed a million-entry cache's 8 MB
     // table and its slab region with 4 KB pages.
@@ -134,12 +135,13 @@ fn large_tables_and_slab_regions_ask_linux_for_huge_pages() {
     let table = cache.table.as_ptr() as usize + size_of_val(&*cache.table) / 2;
     let (region, length) = cache.slots.region_span();
     for (name, address) in [("table", table), ("slab region", region + length / 2)] {
-        let flags = mapping_flags(address);
+        let flags = mapping_flags(address)?;
         assert!(
             flags.iter().any(|flag| flag == "hg"),
             "the {name} is not advised for huge pages: {flags:?}"
         );
     }
+    Ok(())
 }
 
 #[test]

@@ -90,6 +90,17 @@ fn a_cache_reserves_its_built_capacity_and_its_weight_limit_resizes() {
     assert!(cache.insert(1_000, 200));
 }
 
+/// Writes thread `thread`'s keys and reads their neighbours back.
+fn write_and_read(cache: &ShardedCache<u64, u64>, thread: u64) {
+    for round in 0..STRESS_ROUNDS / 4 {
+        let key = (thread << 32) | (round % 5_000);
+        cache.insert(key, key);
+        if let Some(value) = cache.get(&(key ^ 1)) {
+            assert_eq!(value, key ^ 1);
+        }
+    }
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "parking_lot's futex wait fails Miri's variadic check")]
 fn resizing_while_other_threads_write_and_read_keeps_the_last_limit() {
@@ -99,15 +110,7 @@ fn resizing_while_other_threads_write_and_read_keeps_the_last_limit() {
     thread::scope(|scope| {
         for thread in 0..4_u64 {
             let cache = &cache;
-            scope.spawn(move || {
-                for round in 0..STRESS_ROUNDS / 4 {
-                    let key = (thread << 32) | (round % 5_000);
-                    cache.insert(key, key);
-                    if let Some(value) = cache.get(&(key ^ 1)) {
-                        assert_eq!(value, key ^ 1);
-                    }
-                }
-            });
+            scope.spawn(move || write_and_read(cache, thread));
         }
         for round in 0..20 {
             cache.set_capacity(if round % 2 == 0 { 300 } else { 4_000 });

@@ -20,11 +20,11 @@ fn inserts_reads_replaces_and_removes() {
 }
 
 #[test]
-fn a_guard_keeps_borrowed_values_alive_across_replacement_and_eviction() {
+fn a_guard_keeps_borrowed_values_alive_across_replacement_and_eviction() -> TestResult {
     let cache = ShardedCache::new(8);
     cache.insert(1_u64, "first".to_owned());
     let mut guard = cache.pin();
-    let first = guard.get(&1).expect("resident");
+    let first = guard.get(&1).ok_or("the key is resident")?;
     cache.insert(1, "second".to_owned());
     for key in 100..1_000_u64 {
         cache.insert(key, key.to_string());
@@ -32,10 +32,11 @@ fn a_guard_keeps_borrowed_values_alive_across_replacement_and_eviction() {
     assert_eq!(first, "first", "the guard keeps a replaced value alive");
     guard.refresh();
     assert_ne!(guard.get(&1).map(String::as_str), Some("first"));
+    Ok(())
 }
 
 #[test]
-fn weights_bound_each_shard_and_oversized_values_replace_nothing() {
+fn weights_bound_each_shard_and_oversized_values_replace_nothing() -> TestResult {
     struct Length;
     impl Weighter<u64, String> for Length {
         fn weight(&self, _key: &u64, value: &String) -> u64 {
@@ -53,7 +54,9 @@ fn weights_bound_each_shard_and_oversized_values_replace_nothing() {
     }
     assert!(cache.len() <= 40);
     // Growing a resident value evicts others in its shard.
-    let resident = (0..1_000_u64).find(|key| cache.get(key).is_some()).unwrap();
+    let resident = (0..1_000_u64)
+        .find(|key| cache.get(key).is_some())
+        .ok_or("some key is resident")?;
     assert!(cache.insert(resident, "y".repeat(90)));
     assert_eq!(cache.get(&resident).map(|value| value.len()), Some(90));
     assert!(cache.weight() <= 400);
@@ -67,6 +70,7 @@ fn weights_bound_each_shard_and_oversized_values_replace_nothing() {
             .map(|value| value.len() as u64)
             .sum::<u64>()
     );
+    Ok(())
 }
 
 #[test]
@@ -109,10 +113,9 @@ fn peek_and_contains_key_leave_no_access_mark() {
 }
 
 #[test]
-fn caches_guards_and_results_print_for_debugging() {
+fn caches_guards_and_results_print_for_debugging() -> TestResult {
     // A struct holding a cache derives `Debug` whatever its entries are.
     #[derive(Debug)]
-    #[allow(dead_code, reason = "printed, not read")]
     struct State {
         cache: ShardedCache<u64, std::cell::RefCell<()>>,
     }
@@ -128,7 +131,7 @@ fn caches_guards_and_results_print_for_debugging() {
         "Value(10)"
     );
     let GuardResult::Guard(guard) = cache.get_value_or_guard(&2, None) else {
-        panic!("a missing key hands its caller the guard");
+        return Err("a missing key hands its caller the guard".into());
     };
     assert_eq!(format!("{guard:?}"), "PlaceholderGuard { key: 2, .. }");
     assert_eq!(
@@ -139,7 +142,9 @@ fn caches_guards_and_results_print_for_debugging() {
     let state = State {
         cache: ShardedCache::new(10),
     };
+    assert!(state.cache.is_empty());
     assert!(format!("{state:?}").starts_with("State { cache: ShardedCache {"));
+    Ok(())
 }
 
 #[test]

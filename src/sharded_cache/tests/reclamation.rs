@@ -84,7 +84,7 @@ fn memory_a_guard_held_is_freed_after_it_drops() {
 
 #[test]
 // Threads take turns, so no parking_lot lock is ever contended.
-fn a_thread_that_exits_returns_its_vacant_slots() {
+fn a_thread_that_exits_returns_its_vacant_slots() -> TestResult {
     let cache = Arc::new(ShardedCacheBuilder::new(64).shards(1).build::<u64, u64>());
     {
         let cache = Arc::clone(&cache);
@@ -96,17 +96,18 @@ fn a_thread_that_exits_returns_its_vacant_slots() {
             cache.maintain();
         })
         .join()
-        .expect("the writer completes");
+        .map_err(|_| "the writer panicked")?;
     }
     assert!(
         cache.slots.depot_len() > 0,
         "the exited thread's stack returned to the depot"
     );
+    Ok(())
 }
 
 #[test]
 // Threads take turns, so no parking_lot lock is ever contended.
-fn dropping_a_cache_leaves_other_threads_stacks_harmless() {
+fn dropping_a_cache_leaves_other_threads_stacks_harmless() -> TestResult {
     let first = Arc::new(ShardedCache::<u64, u64>::new(64));
     let (go, wait) = std::sync::mpsc::channel::<()>();
     let (done, finished) = std::sync::mpsc::channel::<()>();
@@ -119,21 +120,23 @@ fn dropping_a_cache_leaves_other_threads_stacks_harmless() {
             first.clear();
             first.maintain();
             drop(first);
-            done.send(()).expect("the test waits");
+            done.send(()).map_err(|_| "the test waits")?;
             // The first cache is gone; this thread's stack for it holds
             // freed slots that must never be touched again.
-            wait.recv().expect("the test releases the worker");
+            wait.recv().map_err(|_| "the test releases the worker")?;
             let second = ShardedCache::<u64, u64>::new(64);
             for key in 0..500 {
                 second.insert(key, key + 1);
             }
             assert_eq!(second.get(&499), Some(500));
+            Ok::<_, &str>(())
         })
     };
-    finished.recv().expect("the worker used the first cache");
+    finished.recv()?;
     drop(first);
-    go.send(()).expect("the worker waits");
-    worker.join().expect("the worker completes");
+    go.send(())?;
+    worker.join().map_err(|_| "the worker panicked")??;
+    Ok(())
 }
 
 #[test]
@@ -156,7 +159,7 @@ fn writes_that_remove_one_entry_retire_it_without_the_loop() {
 }
 
 #[test]
-fn writes_reach_the_threads_slot_stack_without_searching() {
+fn writes_reach_the_threads_slot_stack_without_searching() -> TestResult {
     // A thread of its own, whose first slot stack is this cache's.
     thread::spawn(|| {
         let cache: ShardedCache<u64, u64> = ShardedCacheBuilder::new(64).shards(1).build();
@@ -179,11 +182,12 @@ fn writes_reach_the_threads_slot_stack_without_searching() {
         );
     })
     .join()
-    .expect("the writer finishes");
+    .map_err(|_| "the writer panicked")?;
+    Ok(())
 }
 
 #[test]
-fn a_single_cache_threads_writes_skip_the_shared_stack_list() {
+fn a_single_cache_threads_writes_skip_the_shared_stack_list() -> TestResult {
     thread::spawn(|| {
         let cache: ShardedCache<u64, u64> = ShardedCacheBuilder::new(64).shards(1).build();
         let borrows = || STACK_BORROWS.with(std::cell::Cell::get);
@@ -200,12 +204,13 @@ fn a_single_cache_threads_writes_skip_the_shared_stack_list() {
         );
     })
     .join()
-    .expect("the writer finishes");
+    .map_err(|_| "the writer panicked")?;
+    Ok(())
 }
 
 #[test]
 #[cfg_attr(miri, ignore = "parking_lot's futex wait fails Miri's variadic check")]
-fn other_writers_drain_the_retired_queue_of_an_idle_thread() {
+fn other_writers_drain_the_retired_queue_of_an_idle_thread() -> TestResult {
     let cache = Arc::new(ShardedCacheBuilder::new(256).shards(4).build::<u64, u64>());
     let idle_queue = {
         let cache = Arc::clone(&cache);
@@ -216,11 +221,11 @@ fn other_writers_drain_the_retired_queue_of_an_idle_thread() {
             crate::sharded_arena::retired_queue_index()
         })
         .join()
-        .expect("the idle thread's writes complete")
+        .map_err(|_| "the idle thread panicked")?
     };
     if idle_queue == crate::sharded_arena::retired_queue_index() {
         // Thread indices 64 apart share a queue; nothing to compare.
-        return;
+        return Ok(());
     }
     assert!(
         cache.retired.queued(idle_queue) > 0,
@@ -235,4 +240,5 @@ fn other_writers_drain_the_retired_queue_of_an_idle_thread() {
         0,
         "the idle thread's queue was not drained"
     );
+    Ok(())
 }

@@ -36,7 +36,7 @@ fn the_frequency_sketch_counts_each_key_up_to_fifteen() {
 }
 
 #[test]
-fn the_frequency_sketch_raises_only_a_keys_smallest_counters() {
+fn the_frequency_sketch_raises_only_a_keys_smallest_counters() -> TestResult {
     // In a one-line sketch keys often share a counter. A key whose other
     // counter is lower leaves the shared one to the key that raised it.
     let sketch = FrequencySketch::new(16, 16);
@@ -51,7 +51,7 @@ fn the_frequency_sketch_raises_only_a_keys_smallest_counters() {
                 .count()
                 == 1
         })
-        .expect("a one-line sketch has keys sharing one counter");
+        .ok_or("a one-line sketch has keys sharing one counter")?;
     for _ in 0..5 {
         sketch.increment(hash(1));
     }
@@ -62,10 +62,11 @@ fn the_frequency_sketch_raises_only_a_keys_smallest_counters() {
         let expected = if first.contains(&counter) { 5 } else { 1 };
         assert_eq!(sketch.counter(counter), expected);
     }
+    Ok(())
 }
 
 #[test]
-fn the_frequency_sketch_halves_every_counter_once_per_aging_period() {
+fn the_frequency_sketch_halves_every_counter_once_per_aging_period() -> TestResult {
     let capacity = 1_024;
     let sketch = FrequencySketch::new(capacity, capacity);
     let hash = |key: u64| BuildHasherDefault::<DefaultHasher>::default().hash_one(key);
@@ -73,7 +74,7 @@ fn the_frequency_sketch_halves_every_counter_once_per_aging_period() {
         sketch.increment(hash(1));
     }
     // A period's evictions halve each word of counters once.
-    let period = u64::try_from(SKETCH_AGING_PER_ENTRY * capacity).expect("fits u64");
+    let period = u64::try_from(SKETCH_AGING_PER_ENTRY * capacity)?;
     for evictions in 1..=period {
         sketch.age(evictions);
     }
@@ -82,4 +83,5 @@ fn the_frequency_sketch_halves_every_counter_once_per_aging_period() {
         sketch.age(evictions);
     }
     assert_eq!(sketch.estimate(hash(1)), 3);
+    Ok(())
 }

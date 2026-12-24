@@ -19,7 +19,7 @@ impl Future for YieldOnce {
 }
 
 #[test]
-fn async_loads_are_send_and_hit_without_loading() {
+fn async_loads_are_send_and_hit_without_loading() -> TestResult {
     fn assert_send<T: Send>(_: &T) {}
     let cache = ShardedCache::<u64, String>::new(100);
     let load = cache.get_or_insert_async(&1, async { "one".to_owned() });
@@ -28,9 +28,10 @@ fn async_loads_are_send_and_hit_without_loading() {
         cache.get_or_try_insert_async(&2, async { Ok::<_, std::io::Error>("two".to_owned()) });
     assert_send(&try_load);
     assert_eq!(block_on(load), "one");
-    assert_eq!(block_on(try_load).expect("the load succeeds"), "two");
-    let hit = cache.get_or_insert_async(&1, async { unreachable!("a hit never loads") });
-    assert_eq!(block_on(hit), "one");
+    assert_eq!(block_on(try_load)?, "two");
+    let hit = cache.get_or_insert_async(&1, async { "loaded again".to_owned() });
+    assert_eq!(block_on(hit), "one", "a hit never loads");
+    Ok(())
 }
 
 #[test]

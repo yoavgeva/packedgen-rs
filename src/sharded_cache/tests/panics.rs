@@ -56,26 +56,29 @@ fn panics_in_hash_eq_weigher_and_clone_leave_the_cache_whole() {
         if round % 7 == 0 {
             ARMED.with(|armed| armed.set(1 + (random >> 20) % 4));
         }
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match random % 9 {
-            0..=3 => {
-                cache.insert(key, Value(round));
-            }
-            4 => {
-                cache.insert_many((0..3).map(|step| (Key((random + step) % 200), Value(round))));
-            }
-            5 => {
-                cache.remove(&key);
-            }
-            6 => {
-                let _ = cache.get(&key);
-            }
-            7 => {
-                let _ = cache.get_or_insert_with(&key, || Value(round));
-            }
-            _ => {
-                let _ = cache.replace(key, Value(round));
-            }
-        }));
+        drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || match random % 9 {
+                0..=3 => {
+                    cache.insert(key, Value(round));
+                }
+                4 => {
+                    cache
+                        .insert_many((0..3).map(|step| (Key((random + step) % 200), Value(round))));
+                }
+                5 => {
+                    cache.remove(&key);
+                }
+                6 => {
+                    let _ = cache.get(&key);
+                }
+                7 => {
+                    let _ = cache.get_or_insert_with(&key, || Value(round));
+                }
+                _ => {
+                    cache.replace(key, Value(round)).ok();
+                }
+            },
+        )));
         ARMED.with(|armed| armed.set(0));
     }
     for key in 0..200 {
