@@ -103,7 +103,10 @@ fn overflow_chunks_are_freed_once_their_slots_return() {
         0,
         "a vacant overflow chunk was kept"
     );
-    assert!(!store.names_chunk(0), "a freed chunk's handles still decode");
+    assert!(
+        !store.names_chunk(0),
+        "a freed chunk's handles still decode"
+    );
     store.give(&region);
     assert!(
         store.in_region(store.take().0),
