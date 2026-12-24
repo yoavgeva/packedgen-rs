@@ -129,6 +129,73 @@ fn resizing_while_other_threads_write_and_read_keeps_the_last_limit() {
     assert!(cache.len() <= 300);
 }
 
+#[test]
+fn a_write_that_a_lower_weight_limit_overtakes_leaves_its_shard_within_it() {
+    // The limit falls between the write's check of its value's weight and
+    // its shard lock.
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let cache = Arc::new(
+        ShardedCacheBuilder::new(100)
+            .shards(1)
+            .max_weight(1_000)
+            .weighter(|_: &u64, value: &u64| *value)
+            .removal_listener({
+                let heard = Arc::clone(&heard);
+                move |key: &u64, value: &u64, cause| heard.lock().push((*key, *value, cause))
+            })
+            .build::<u64, u64>(),
+    );
+    let lower_at_the_next_lock = || {
+        let cache = Arc::clone(&cache);
+        BEFORE_SHARD_LOCK.set(Some(Box::new(move || cache.set_max_weight(100))));
+    };
+    let refill = || {
+        cache.set_max_weight(1_000);
+        cache.insert(1, 10);
+        cache.insert(2, 20);
+        heard.lock().clear();
+    };
+    let slots = |cache: &ShardedCache<u64, u64, _, _, _>| cache.memory_used().entries;
+
+    // As a value found too heavy at first, it removes the one it replaces.
+    refill();
+    lower_at_the_next_lock();
+    let cached = cache.insert(1, 500);
+    assert_eq!(cache.weight(), 20, "the limit is {}", cache.max_weight());
+    assert!(!cached);
+    assert_eq!((cache.peek(&1), cache.peek(&2)), (None, Some(20)));
+    assert_eq!(*heard.lock(), [(1, 10, RemovalCause::Replaced)]);
+    refill();
+    lower_at_the_next_lock();
+    assert!(!cache.insert(3, 500));
+    assert_eq!((cache.peek(&3), cache.weight()), (None, 30));
+    assert!(heard.lock().is_empty());
+
+    refill();
+    lower_at_the_next_lock();
+    assert_eq!(cache.replace(1, 500), Err((1, 500)));
+    assert_eq!((cache.peek(&1), cache.weight()), (None, 20));
+    assert_eq!(*heard.lock(), [(1, 10, RemovalCause::Replaced)]);
+
+    // A load's callers get its value, which is not cached.
+    refill();
+    let loaded = cache.get_or_insert_with(&3, || {
+        lower_at_the_next_lock();
+        500
+    });
+    assert_eq!((loaded, cache.peek(&3), cache.weight()), (500, None, 30));
+    assert!(cache.flights.iter().all(|lane| lane.0.lock().is_empty()));
+
+    // Each refused value gave its slot back.
+    let before = slots(&cache);
+    for _ in 0..2_000 {
+        cache.set_max_weight(1_000);
+        lower_at_the_next_lock();
+        assert!(!cache.insert(4, 500));
+    }
+    assert_eq!(slots(&cache), before);
+}
+
 type Action = Box<dyn FnOnce() + Send>;
 
 /// A listener that runs its action at the first removal it hears.

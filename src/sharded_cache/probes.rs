@@ -5,6 +5,9 @@ thread_local! {
     pub(super) static WINDOW_EVICTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static RELOCATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static MAIN_RECORDS_EXAMINED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Runs once, when this thread is about to take a shard lock.
+    pub(super) static BEFORE_SHARD_LOCK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
     /// Shard locks this thread has taken.
     pub(super) static SHARD_LOCKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Eviction prefetches this thread has issued.

@@ -14,7 +14,7 @@ use super::bucket::Bucket;
 use super::filters::Filters;
 use super::main_queue::MainQueue;
 #[cfg(test)]
-use super::probes::SHARD_LOCKS;
+use super::probes::{BEFORE_SHARD_LOCK, SHARD_LOCKS};
 use super::sketch::FrequencySketch;
 use super::writer::{LockedShard, PendingCounts, ShardWriter};
 
@@ -182,7 +182,12 @@ impl ShardLock {
         sketch: &'shard FrequencySketch,
     ) -> LockedShard<'shard> {
         #[cfg(test)]
-        SHARD_LOCKS.with(|count| count.set(count.get() + 1));
+        {
+            SHARD_LOCKS.with(|count| count.set(count.get() + 1));
+            if let Some(before) = BEFORE_SHARD_LOCK.take() {
+                before();
+            }
+        }
         LockedShard {
             counts: self,
             limits,

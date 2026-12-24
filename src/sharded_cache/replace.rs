@@ -54,6 +54,14 @@ where
         // live value is found, and otherwise given back unwritten.
         let (slot, raw) = self.slots.take();
         let mut writer = shard.lock();
+        if weight > shard.limits.weight() {
+            // A resize lowered the limit since the check above.
+            self.remove_outweighed(shard, &mut writer, hash, &key, &pin, &mut removed);
+            drop(writer);
+            self.slots.give(&[slot]);
+            self.after_write(&removed, pin);
+            return Err((key, value));
+        }
         let found = shard.find(hash, |current| {
             // SAFETY: published in this table while `pin` is held.
             unsafe { entry(&pin, current) }.value().0 == key

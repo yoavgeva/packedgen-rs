@@ -9,7 +9,9 @@ use super::ShardedCache;
 use super::entry::entry;
 use super::listener::{RemovalCause, RemovalListener};
 use super::retire::Removed;
+use super::shard::ShardView;
 use super::weighter::Weighter;
+use super::writer::LockedShard;
 
 impl<K, V, W, S, L> ShardedCache<K, V, W, S, L>
 where
@@ -31,10 +33,6 @@ where
     /// Removes `key` as [`Self::remove`] does, telling the listener `cause`
     /// for a live value. One body out of line, as `remove`'s was, which
     /// `remove` and writes too heavy to cache share.
-    #[allow(
-        unsafe_code,
-        reason = "dereferences handles unpublished under the shard lock"
-    )]
     pub(super) fn remove_as<Q>(&self, key: &Q, cause: RemovalCause) -> bool
     where
         K: Borrow<Q>,
@@ -44,25 +42,77 @@ where
         let shard = self.shard(hash);
         let pin = self.epochs.pin();
         let mut removed = Removed::new();
-        let mut live = false;
         let mut writer = shard.lock();
+        let live = self.remove_locked(shard, &mut writer, (hash, key, cause), &pin, &mut removed);
+        drop(writer);
+        self.after_write(&removed, pin);
+        live
+    }
+
+    /// Removes the entry that a write of `key` was to replace: the shard's
+    /// weight limit fell below the new value's weight after the write
+    /// checked it. As for a value found too heavy at that check, a reader
+    /// then never sees the one the caller replaced. Requires the shard lock.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn remove_outweighed(
+        &self,
+        shard: ShardView<'_, (K, V)>,
+        writer: &mut LockedShard<'_>,
+        hash: u64,
+        key: &K,
+        pin: &EpochPin<'_>,
+        removed: &mut Removed<(K, V)>,
+    ) {
+        self.remove_locked(
+            shard,
+            writer,
+            (hash, key, RemovalCause::Replaced),
+            pin,
+            removed,
+        );
+    }
+
+    /// Unpublishes the entry of `key`, whose hash is `hash`, under the shard
+    /// lock, pushing it to `removed` with `cause` if it is live, and
+    /// supersedes the key's loads. Returns whether it was live.
+    #[allow(
+        clippy::inline_always,
+        reason = "the body of a removal, which `remove_as` keeps in one piece"
+    )]
+    #[allow(
+        unsafe_code,
+        reason = "dereferences handles unpublished under the shard lock"
+    )]
+    #[inline(always)]
+    fn remove_locked<Q>(
+        &self,
+        shard: ShardView<'_, (K, V)>,
+        writer: &mut LockedShard<'_>,
+        (hash, key, cause): (u64, &Q, RemovalCause),
+        pin: &EpochPin<'_>,
+        removed: &mut Removed<(K, V)>,
+    ) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         if writer.loads() != 0 {
             self.supersede_loads(hash, key);
         }
         let found = shard.find(hash, |handle| {
             // SAFETY: published in this table while `pin` is held.
-            unsafe { entry(&pin, handle) }.value().0.borrow() == key
+            unsafe { entry(pin, handle) }.value().0.borrow() == key
         });
-        if let Some((index, _)) = found {
-            let handle = shard.clear(index);
-            // SAFETY: the clear unpublished `handle` while `pin` is held.
-            let removed_entry = unsafe { entry(&pin, handle) };
-            writer.left(removed_entry.weight());
-            live = !self.expired(removed_entry, &mut None);
-            removed.push(handle, writer.left_as(!live, cause));
-        }
-        drop(writer);
-        self.after_write(&removed, pin);
+        let Some((index, _)) = found else {
+            return false;
+        };
+        let handle = shard.clear(index);
+        // SAFETY: the clear unpublished `handle` while `pin` is held.
+        let removed_entry = unsafe { entry(pin, handle) };
+        writer.left(removed_entry.weight());
+        let live = !self.expired(removed_entry, &mut None);
+        removed.push(handle, writer.left_as(!live, cause));
         live
     }
 

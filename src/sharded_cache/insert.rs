@@ -164,7 +164,13 @@ where
         // SAFETY: the caller's own filled slot, published below or never.
         let key = &unsafe { entry(pin, handle) }.value().0;
         let mut writer = shard.lock();
-        if !self.supersede_for_write(writer.loads(), hash, key, landing) {
+        // Checked again under the lock, as a resize may have lowered the
+        // limit since: no eviction would make room for a heavier value.
+        let fits = weight <= shard.limits.weight();
+        if !fits && landing.is_none() {
+            self.remove_outweighed(shard, &mut writer, hash, key, pin, removed);
+        }
+        if !fits || !self.supersede_for_write(writer.loads(), hash, key, landing) {
             drop(writer);
             // SAFETY: the caller's own slot, filled above and never
             // published.
