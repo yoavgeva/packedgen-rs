@@ -76,6 +76,7 @@ fn a_threads_vacant_slots_return_to_the_depot_when_it_exits() -> TestResult {
 #[test]
 fn overflow_chunks_are_freed_once_their_slots_return() {
     let store = SlotStore::<u64>::new(16);
+    assert!(!store.names_chunk(0), "no chunk was allocated yet");
     let region: Vec<_> = (0..16).map(|_| store.take().0).collect();
     let overflow: Vec<_> = (0..1_000)
         .map(|_| {
@@ -90,6 +91,7 @@ fn overflow_chunks_are_freed_once_their_slots_return() {
         .collect();
     assert!(overflow.iter().all(|&slot| !store.in_region(slot)));
     assert!(store.overflow_chunks() > 0);
+    assert!(store.names_chunk(0));
     store.give(&overflow[..500]);
     assert!(
         store.overflow_chunks() > 0,
@@ -101,6 +103,7 @@ fn overflow_chunks_are_freed_once_their_slots_return() {
         0,
         "a vacant overflow chunk was kept"
     );
+    assert!(!store.names_chunk(0), "a freed chunk's handles still decode");
     store.give(&region);
     assert!(
         store.in_region(store.take().0),

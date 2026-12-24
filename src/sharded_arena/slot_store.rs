@@ -198,4 +198,9 @@ impl<T> SlotStore<T> {
     pub(crate) fn overflow_chunks(&self) -> usize {
         self.depot.state.lock().overflow.len()
     }
+
+    /// Whether handles into overflow chunk `id` decode.
+    pub(super) fn names_chunk(&self, id: usize) -> bool {
+        self.depot.directory.get(id).is_some()
+    }
 }
