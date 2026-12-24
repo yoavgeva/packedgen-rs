@@ -241,3 +241,34 @@ fn retain_supersedes_every_load() -> TestResult {
     assert!(cache.flights.iter().all(|lane| lane.0.lock().is_empty()));
     Ok(())
 }
+
+#[test]
+fn replace_supersedes_the_load_of_a_key_a_stalled_read_revived() -> TestResult {
+    let cache = ShardedCacheBuilder::new(100)
+        .time_to_idle(HOUR)
+        .build::<u64, u64>();
+    cache.insert(1, 10);
+    // A read finds the entry live and reads the clock, then stalls before
+    // it moves the deadline to an hour from then.
+    cache.advance_clock(59 * MINUTE);
+    let pin = cache.epochs.pin();
+    let entry = cache
+        .live_entry(&pin, &1, cache.hash(&1))
+        .ok_or("the entry has a minute left")?;
+    let read_at = cache.deadline(Duration::from_nanos(1));
+    let idle_until = cache.deadline(HOUR);
+    // Meanwhile the entry expires, and a caller loads the key.
+    cache.advance_clock(2 * MINUTE);
+    let stale = miss(&cache, 1)?;
+    entry.extend_deadline(idle_until, read_at);
+    assert_eq!(
+        cache.peek(&1),
+        Some(10),
+        "the stalled read revives the entry"
+    );
+    assert_eq!(cache.replace(1, 11), Ok(()));
+    assert!(!stale.insert(9), "a load the replacement superseded");
+    assert_eq!(cache.get(&1), Some(11));
+    assert!(cache.flights.iter().all(|lane| lane.0.lock().is_empty()));
+    Ok(())
+}

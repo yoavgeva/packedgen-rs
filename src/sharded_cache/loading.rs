@@ -52,11 +52,12 @@ where
     /// its own `load`. A `load` that reads this key through the cache
     /// deadlocks.
     ///
-    /// A write to the key while it loads (an insert, a removal, a
-    /// `remove_if` whether or not it removes a value, a `retain`, a clear,
-    /// or a drain) supersedes the load, which may have read its source
-    /// before the write: its value still goes to the callers sharing it, but
-    /// is not cached, and callers that miss the key afterwards load it again.
+    /// A write to the key while it loads (an insert, a replacement, a
+    /// removal, a `remove_if` whether or not it removes a value, a `retain`,
+    /// a clear, or a drain) supersedes the load, which may have read its
+    /// source before the write: its value still goes to the callers sharing
+    /// it, but is not cached, and callers that miss the key afterwards load
+    /// it again.
     /// So removing a key after updating its source leaves no older value
     /// cached.
     ///

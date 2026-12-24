@@ -74,6 +74,13 @@ where
             self.slots.give(&[slot]);
             return Err((key, value));
         };
+        // Loads list only keys without a live value, but a read of an entry
+        // that expires by time to idle checks its deadline before it moves
+        // it. One that stalls in between revives an entry that expired, and
+        // may be loading, meanwhile.
+        if writer.loads() != 0 {
+            self.supersede_loads(hash, &key);
+        }
         // SAFETY: `take` handed this vacant slot to this caller alone,
         // and nothing reaches it before the exchange publishes it.
         unsafe { fill(slot, (key, value), compact_weight, expires_at) };
