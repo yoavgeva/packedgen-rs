@@ -115,8 +115,9 @@ impl Sketch {
     pub(crate) fn age(&mut self) {
         self.evictions = self.evictions.wrapping_add(1);
         if self.evictions.is_multiple_of(AGING) {
-            let words = self.lines.len().wrapping_mul(WORDS).max(1);
-            let word = (self.evictions / AGING) % words;
+            let words = self.lines.len().wrapping_mul(WORDS);
+            let turn = self.evictions / AGING;
+            let word = turn.checked_rem(words).unwrap_or(0);
             let line = self.lines.get_mut(word / WORDS);
             if let Some(word) = line.and_then(|line| line.0.get_mut(word % WORDS)) {
                 *word = (*word >> 1) & HALVES;

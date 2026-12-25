@@ -107,8 +107,8 @@ impl<S: BuildHasher> ByteCache<S> {
         })
     }
 
-    /// Removes `key`, and makes every [`Vacancy`] seen for it fail. Returns
-    /// whether it had an entry.
+    /// Removes `key`, and makes every [`Vacancy`](crate::Vacancy) seen for it
+    /// fail. Returns whether it had an entry.
     ///
     /// # Examples
     ///
