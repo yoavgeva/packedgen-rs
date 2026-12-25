@@ -36,7 +36,9 @@ entry. Tables are sized once and never rebuilt.
   entries. Caches large enough to give every shard at least 256 entries split
   further, up to sixteen shards per thread, so writers rarely wait on one
   shard's lock. A shard holds its share of the entry and weight limits, and
-  writers take its mutex.
+  writers take its mutex. The shard and the home bucket come from products
+  that mix every hash bit; the tag is bits 32 to 39 as they are, so a custom
+  hasher must spread those.
 - **One bucket table.** All shards' 64-byte buckets form one table, in
   stretches of equal length. A read computes its bucket from the hash and two
   fields of the cache, without loading the shard.
@@ -51,6 +53,9 @@ entry. Tables are sized once and never rebuilt.
   The alternate lies an offset past the home that the key's tag picks.
   - The home's overflow count is the number of its keys that live in their
     alternates. A lookup reads the alternate only when that count is nonzero.
+    The count shares its word with slots 8 and 9's tags, so a lookup that
+    passed one of those tags without finding its key loads the count again:
+    the key may have moved to its alternate since the first load.
   - A bit per slot, in the meta word, marks a key living in its alternate.
     With the slot's tag it names the key's other bucket, so relocation and
     removal never read a resident's key to find it.
@@ -111,7 +116,8 @@ entry. Tables are sized once and never rebuilt.
   - Every 16 retirements a writer visits one other queue. It drains it only
     if the queue's newest entry is aged, meaning its thread has retired
     nothing for three advances, and then returns to it until it is empty.
-    `maintain()` drains every queue.
+    `maintain()` drains every queue. So a removed value is dropped by later
+    writes or by `maintain()`, not by its removal.
   - A thread's stack overflows into a shared depot, draws from it in batches
     of 32, and returns to it when the thread exits. The region is freed when
     the cache drops; a stack left for a dropped cache is forgotten without
@@ -128,7 +134,9 @@ entry. Tables are sized once and never rebuilt.
   announcements").
 - **Weights.** Weights come from a `Weighter`. A value heavier than its shard's
   share of the weight limit is refused, and any previous value for its key is
-  removed, so readers never see a value the caller replaced.
+  removed, so readers never see a value the caller replaced. A write checks
+  the weight before it takes the shard lock, to refuse without a slot, and
+  again under it, as a resize may lower the limit in between.
 
 ## API beyond get and insert
 
@@ -142,15 +150,20 @@ entry. Tables are sized once and never rebuilt.
   - The leader's insert unlists the flight under the shard lock. A caller
     that finds no flight looks the key up again under that lock, so it
     either joins the flight or sees the inserted value.
-  - Writes supersede loads. An insert, removal, clear, or drain unlists the
-    flights of its keys under the shard lock and marks them superseded; the
-    leader's insert, under the same lock, then caches nothing, while its
-    callers still get the value. A loader may read its source before an
-    invalidation (update the source, then remove the key) and insert after
-    it; without this the old value would stay cached. Callers that miss
-    after the write list a new flight and load afresh. A count of listed
-    flights, on the shard's limits line that inserts read anyway, spares
-    writes the lane when nothing loads.
+  - Writes supersede loads. An insert, replacement, removal, `remove_if`,
+    clear, or drain unlists the flights of its keys under the shard lock and
+    marks them superseded, and `retain` every flight of each shard it visits;
+    the leader's insert, under the same lock, then caches nothing, while its
+    callers still get the value. `remove_if` does so even if it removes
+    nothing, and `retain` even if it keeps everything: neither can offer its
+    predicate a value still loading. A loader may read its source before an
+    invalidation (update the source, then remove the key) and insert after it;
+    without this the old value would stay cached. Callers that miss after the
+    write list a new flight and load afresh. A replacement finds a live value
+    and a flight together only under a time to idle, when a stalled read
+    revives an entry that expired meanwhile. A count of listed flights, on the
+    shard's limits line that inserts read anyway, spares writes the lane when
+    nothing loads.
   - If the loader fails or panics, the flight is abandoned and one waiter
     loads again with its own loader.
   - `get_or_insert_async` and `get_or_try_insert_async` share the flights.
@@ -197,11 +210,15 @@ entry. Tables are sized once and never rebuilt.
   thread, so the read path adds one uncontended atomic increment.
   `peek` and `contains_key` neither count nor mark entries as read.
 - **Removal listener.** A `RemovalListener` hears each entry that leaves, with
-  a cause: `Size`, `Expired`, `Replaced`, or `Explicit`. The cache calls it
-  after releasing the shard lock and before retiring the entry. It may use the
-  cache, but must not load the removed key through `get_or_insert_with`: the
-  removal can come from that key's own load on the same thread. A listener
-  that panics still leaves every removed entry retired.
+  a cause: `Size`, `Expired`, `Replaced`, or `Explicit`. `Size` also covers
+  an eviction because both of a new key's buckets were full. The cache calls
+  the listener after releasing the shard lock and after queueing the entry
+  for reclamation, while the operation's pin keeps it readable, so a
+  listener that panics still leaves every removed entry queued. It may use
+  the cache, resizes included, but must not load the removed key through
+  `get_or_insert_with`: the removal can come from that key's own load on the
+  same thread. A listener that inserts on every `Size` eviction recurses
+  without limit, as its insert into the full shard evicts again.
 - **Clearing.** `clear` sweeps each shard under its lock. It retires every
   entry, resets the probation, main, and ghost state, and leaves the eviction
   and expiration counts in place.
@@ -210,6 +227,8 @@ entry. Tables are sized once and never rebuilt.
   - Each shard's handles are copied under its lock and read after it is
     released. A shard is seen as it was at one moment, each entry at most
     once, and the loop body may write to the cache.
+  - The clock is read again for each shard, so entries that expire before
+    the iteration reaches their shard are skipped.
   - Iterating is not reading: entries are neither marked nor counted.
   - The cloning iterator refreshes its pin between shards, so a long
     iteration holds back reclamation for one shard's copy at most.
@@ -224,9 +243,10 @@ entry. Tables are sized once and never rebuilt.
 - **Conditional writes.** `remove_if` offers a live value to its
   predicate and removes it under the same shard lock, so no write to the
   key lands between the decision and the removal; the predicate must not
-  write to the cache. `replace` writes a key only if it holds a live value
-  and otherwise hands the pair back. It takes its slot before locking, as
-  inserts do, fills it only once it finds the live value, and otherwise
+  call anything that locks a shard: no write, loader, iteration, `retain`,
+  resize, or `memory_used`. `replace` writes a key only if it holds a live
+  value and otherwise hands the pair back. It takes its slot before locking,
+  as inserts do, fills it only once it finds the live value, and otherwise
   gives it back unwritten; a value too heavy to cache removes the old one,
   as an insert's does. Expired entries count as absent for both.
 - **Draining.** `drain` empties each shard under its lock when it
@@ -248,34 +268,37 @@ entry. Tables are sized once and never rebuilt.
   - Tables are never rebuilt, so the builder's `max_capacity` reserves the
     table, the slab region, the frequency sketches, and the shard count for
     the largest capacity, about 8 bytes of table per reserved entry beyond
-    the limit; the region and the sketches are zeroed memory, untouched
-    until the capacity grows into them. Without it, the reserve is the
-    built capacity. The default shard count stays within the entry limit:
-    counted for the reserve alone, it raised a ten-entry limit with a
-    reserve of a million to 256, one entry per shard.
+    the limit; the region is uninitialised memory and the sketches zeroed
+    memory, both untouched until the capacity grows into them. Without it,
+    the reserve is the built capacity. The default shard count stays within
+    the entry limit: counted for the reserve alone, it raised a ten-entry
+    limit with a reserve of a million to 256, one entry per shard.
   - `set_capacity` returns the limit it set: the request, raised to one
     entry per shard or lowered to the reserve.
-  - Under a cache-wide resize lock, each shard takes its new shares under
-    its own lock and evicts down to them before the call returns, so the
-    listener hears `Size` for each. A shard whose entry share changes
-    starts its ghost and main filters afresh at the new size, keeping its
-    probation target within the new bounds, and places its sketch's
-    counters in the lines sized for its new share, forgetting the counts.
+  - A resize records its limits and its number under a cache-wide lock,
+    then releases it. Each shard takes its new shares under its own lock,
+    unless a later resize has reached it first, and evicts down to them
+    before the call returns, so the listener hears `Size` for each. The
+    listener may resize the cache in turn, as no cache-wide lock is held
+    while it runs. A shard whose entry share changes starts its ghost and
+    main filters afresh at the new size, keeping its probation target within
+    the new bounds, and places its sketch's counters in the lines sized for
+    its new share, forgetting the counts.
     Before, the sketch kept its built size: a cache grown sixteenfold gave
     each counter sixteen times the keys.
   - Shard limits became atomics read with relaxed loads under the shard
     lock. `get` and `evict` compile to the same instructions; the insert
     body to 1,229 against 1,234.
 - **Batched inserts.** `insert_many` inserts pairs in order, as single inserts
-  would, and returns how many it cached. It takes one epoch pin per call
-  instead of one per insert. Each chunk of 32 keys is hashed, and their home
-  buckets prefetched, before the chunk is inserted. The pin is refreshed
-  between chunks: held across a long batch, it would block every advance past
-  its epoch, and in a test 49,500 removed entries waited, against 96 for
-  single inserts. Removed entries are retired two at a time, so each
-  retirement can also drain two of a backlog. A call with one pair is a
-  plain insert. See "Batched inserts" under "Throughput against quick_cache
-  0.7" for its effect.
+  would, and returns how many it cached. It takes one epoch pin per chunk of 32
+  pairs instead of one per insert. A chunk's keys are hashed, and their home
+  buckets prefetched, before it is inserted. No pin is held between chunks,
+  while the caller's iterator runs: held across a long batch, or an iterator
+  that waits, it would block every advance past its epoch, and in a test 49,500
+  removed entries waited, against 96 for single inserts. Removed entries are
+  retired two at a time, so each retirement can also drain two of a backlog. A
+  call with one pair is a plain insert. See "Batched inserts" under "Throughput
+  against quick_cache 0.7" for its effect.
 
 ## Correctness evidence
 
@@ -292,6 +315,10 @@ entry. Tables are sized once and never rebuilt.
     key's home and of its alternate, and one reading it midway through the
     move, published in its alternate and not yet cleared from its home
     (clearing first passed every other test);
+  - a reader finding a key that leaves its slot after the reader loaded the
+    slot's tag, for each of a home's ten slots, emptied or reused: slots 8
+    and 9 share their word with the overflow count, so the reader loads the
+    count again (failed for both slots before);
   - unread main-area keys leaving in insertion order;
   - forced pair evictions staying under 0.1%;
   - an 8-thread race of replacements, removals, loads, clears, and evictions
@@ -300,10 +327,11 @@ entry. Tables are sized once and never rebuilt.
   - asynchronous and blocking callers, under either kind of leader, loading
     a missing key once; a dropped or failed asynchronous load waking its
     waiter and handing it the key;
-  - batched inserts leaving the cache as single inserts do, pinning once,
-    prefetching each home bucket, letting their removed entries be
-    reclaimed, and draining a reclamation backlog as single inserts do
-    (verified to fail with retirements four at a time);
+  - batched inserts leaving the cache as single inserts do, pinning once a
+    chunk and not while the caller's iterator runs, prefetching each home
+    bucket, letting their removed entries be reclaimed, and draining a
+    reclamation backlog as single inserts do (verified to fail with
+    retirements four at a time);
   - failing and panicking loads handing the key to a waiter;
   - expired entries reading as missing, and leaving before read live keys;
   - reads extending entries by the time to idle while peeks, membership
@@ -311,7 +339,8 @@ entry. Tables are sized once and never rebuilt.
     surviving reads (fails without the extension);
   - statistics, every removal cause, `clear`, and `peek`;
   - iteration visiting each live entry once, without marking it, while the
-    loop body and another thread write;
+    loop body and another thread write, and skipping entries that expire
+    before it reaches their shard;
   - `retain` removing rejected and expired entries with their causes, and
     sparing entries its predicate replaced;
   - `remove_if` removing only what its predicate accepts and never
@@ -328,7 +357,9 @@ entry. Tables are sized once and never rebuilt.
     and invalidates the key, racing loaders on every loading path, never
     leaves an older version cached (the old code failed it in 4 runs of
     5); superseded loads giving back their slots and dropping their
-    values (verified to fail without either); a load taking the shard
+    values (verified to fail without either); `remove_if` superseding its
+    key's load whatever it finds, `retain` every load, and a replacement
+    the load of a key that a stalled read revived; a load taking the shard
     lock twice; and asynchronous waiters that give up during a long load
     reusing their waker slots (1,000 slots before, three after);
   - `drain` yielding live entries once and reporting expired ones, and a
@@ -338,8 +369,10 @@ entry. Tables are sized once and never rebuilt.
   - `set_capacity` evicting down at once and growing back within the
     reserve, and sizing each shard's sketch as one built at its new share
     (fails without the resize); `set_max_weight` evicting down and
-    refusing values heavier than the new shares; and resizes racing four
-    writing threads.
+    refusing values heavier than the new shares; a write that a lower
+    weight limit overtakes before it locks its shard; a listener resizing
+    the cache whose resize it hears from; and resizes racing each other and
+    four writing threads.
 - **Model test.** Random sequences of every operation run against a model
   kept exact by the removal listener, which says which entries left and
   why. After each operation the test checks reads, return values, length,
@@ -438,12 +471,13 @@ RSS). Allocator rounding of the boxed entries is not included.
 
 Overhead beyond the key and value is 27.7 to 28.1 bytes per entry at
 1,000,000 entries, and 31.0 to 35.1 at 100,000, where the slab region's
-spare slots, which a single-threaded fill never touches, add 1 to 4.6 on a
+spare slots, which a single-threaded fill never touches, add 1.2 to 5.2 on a
 16-thread machine (see "The slab region"). The frequency sketch accounts
 for 4.0 to 4.1 of it; before the sketch it was 23.7 to 24.1 and 26.9 to
-31.0, and before four-byte handles 29.1 to 33.3 at both sizes. On a 16-thread machine, a 100,000-entry cache has 256 shards, and
-their fixed state adds about 1.4 bytes per entry; at 1,000,000 entries it
-adds about 0.5:
+31.0, and before four-byte handles 29.1 to 33.3 at both sizes. On a
+16-thread machine, a 100,000-entry cache has 256 shards, and their fixed
+state adds about 1.4 bytes per entry; at 1,000,000 entries it adds 0.13 to
+0.17:
 
 | Component | Bytes per entry |
 | --- | ---: |
@@ -499,8 +533,12 @@ updates readers made through a guard to the old copy.
 
 Requested bytes now include the region's spare slots, which a
 single-threaded fill never touches: at 100,000 entries on 16 threads the
-first spare added 2 to 8.5 bytes per entry, and the current one 1 to 4.6;
+first spare added 2 to 8.5 bytes per entry, and the current one 1.2 to 5.2;
 at 1,000,000 entries, under 1.
+
+A region takes at most 16 GiB, the reach of a region handle. A cache whose
+entry limit and spare need more keeps the rest of its entries in overflow
+chunks.
 
 Throughput against the previous commit was level, but only once both
 sides were built alike. In the first comparison, built with the default
@@ -537,7 +575,7 @@ generations word: 13.3 bytes of table per entry at 80% load, the largest
 share of the overhead. It now holds ten four-byte handles, so the table
 takes 8.0 bytes per entry. A region slot's handle is its offset in words
 from one word below the region's first slot, so readers decode it with one
-add from a base they load before pinning. An overflow slot's handle has the
+add from a base they load after pinning. An overflow slot's handle has the
 top bit set and names its chunk's id and its index there; the chunk's
 address comes from a directory of lazily allocated blocks, found through
 the region's header word, the word just below the first slot.

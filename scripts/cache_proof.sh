@@ -89,20 +89,24 @@ soak() {
     concurrent_reclamation_and_rebuild_soak -- --ignored --nocapture
 }
 
-# Runs one test under Miri by its exact name. A name that matches no test,
-# as after a rename, fails rather than passing with no test run.
-miri_exact() {
-  local flags="$1"
-  shift
+# Runs a command that selects one test by its exact name. A name that matches
+# no test, as after a rename, fails rather than passing with no test run.
+one_test() {
   local log
   log="$(mktemp)"
-  MIRIFLAGS="$flags" cargo +nightly miri test -p packedgen-research "$@" -- --exact 2>&1 | tee "$log"
+  "$@" 2>&1 | tee "$log"
   if ! grep -Eq 'test result: .*[^0-9]1 passed;' "$log"; then
-    printf 'no test ran under Miri for: %s\n' "$*" >&2
+    printf 'not one test ran for: %s\n' "$*" >&2
     rm "$log"
     return 1
   fi
   rm "$log"
+}
+
+miri_exact() {
+  local flags="$1"
+  shift
+  one_test env MIRIFLAGS="$flags" cargo +nightly miri test -p packedgen-research "$@" -- --exact
 }
 
 miri_focused() {
@@ -167,10 +171,10 @@ sanitizers() {
   target="${PACKEDGEN_SANITIZER_TARGET:-$(rustc +nightly -vV | awk '/^host:/ { print $2 }')}"
   RUSTFLAGS="-Zsanitizer=address" RUSTDOCFLAGS="-Zsanitizer=address" \
     cargo +nightly test --target "$target" -p packedgen-research --test direct_packed_cache -- --test-threads=1
-  RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" \
+  one_test env RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" \
     cargo +nightly test -Zbuild-std --target "$target" -p packedgen-research \
     --test direct_packed_cache concurrent_replacement_and_pinned_reads_stay_valid -- --exact
-  RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" \
+  one_test env RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" \
     cargo +nightly test -Zbuild-std --target "$target" -p packedgen-research --features prepared-keys \
     --test direct_packed_cache \
     concurrent_prepared_replacement_batches_recycle_without_lost_values -- --exact
@@ -181,14 +185,29 @@ sanitizers() {
     cargo +nightly test --target "$target" -p packedgen --test sharded_cache_every_operation
   RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" \
     cargo +nightly test -Zbuild-std --target "$target" -p packedgen --test sharded_cache_every_operation
+  # The threaded tests. A test that moves away must not leave a filter that
+  # matches nothing, which libtest reports as a success.
+  local raced=(
+    sharded_cache::tests::races::
+    sharded_cache::tests::resize::racing
+    sharded_cache::tests::loading::
+    sharded_cache::tests::async_loading::
+    sharded_cache::tests::reclamation::
+    sharded_cache::tests::supersede::loads_racing
+    sharded_cache::tests::placeholder::callers_wait
+    sharded_cache::model_check::owners::
+  )
+  local tests filter
+  tests="$(RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" cargo +nightly test -Zbuild-std --target "$target" \
+    -p packedgen --lib -- --list)"
+  for filter in "${raced[@]}"; do
+    if ! grep -Fq -- "$filter" <<<"$tests"; then
+      printf 'no test matches the filter %s\n' "$filter" >&2
+      return 1
+    fi
+  done
   RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" \
-    cargo +nightly test -Zbuild-std --target "$target" -p packedgen --lib -- \
-    sharded_cache::tests::racing sharded_cache::tests::concurrent \
-    sharded_cache::tests::get_or_insert_with sharded_cache::tests::a_failed \
-    sharded_cache::tests::a_thread_that_exits sharded_cache::tests::dropping_a_cache \
-    sharded_cache::tests::other_writers_drain sharded_cache::tests::loads_racing \
-    sharded_cache::tests::async_and_blocking sharded_cache::tests::callers_wait \
-    sharded_cache::model_check::owners_racing
+    cargo +nightly test -Zbuild-std --target "$target" -p packedgen --lib -- "${raced[@]}"
 }
 
 memory_soak() {

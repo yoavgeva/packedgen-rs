@@ -88,5 +88,15 @@ harness = false
 name = "mixed_workloads"
 harness = false
 
-[lints]
-workspace = true
+# Unpublished experiments: they keep the lints they were written under.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+# The nesting limit in clippy.toml is for the crates that ship.
+excessive_nesting = "allow"
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"

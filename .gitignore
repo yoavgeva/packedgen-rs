@@ -6,3 +6,5 @@ Cargo.lock
 *.profraw
 criterion/
 
+/.tools/
+__pycache__/

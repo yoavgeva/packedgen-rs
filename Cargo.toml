@@ -12,9 +12,15 @@ categories = ["caching", "concurrency", "data-structures"]
 include = ["/src", "/tests", "/README.md", "/LICENSE"]
 
 [workspace]
-members = [".", "crates/research", "crates/elastic-core"]
+members = [
+    ".",
+    "crates/bytes",
+    "crates/architecture-tests",
+    "crates/research",
+    "crates/elastic-core",
+]
 # Plain cargo commands at the root build and test the research crate too.
-default-members = [".", "crates/research"]
+default-members = [".", "crates/bytes", "crates/research"]
 resolver = "3"
 
 # Keep release code generation while retaining locations for allocation and
@@ -24,6 +30,13 @@ inherits = "release"
 debug = "line-tables-only"
 strip = "none"
 
+# The Loom models spend their time in the checker itself.
+[profile.dev.package.loom]
+opt-level = 3
+
+[profile.dev.package.generator]
+opt-level = 3
+
 [dependencies]
 foldhash = "0.2.0"
 parking_lot = "0.12"
@@ -32,15 +45,73 @@ parking_lot = "0.12"
 loom = "0.7.2"
 stats_alloc = { version = "0.1.10", features = ["nightly"] }
 
+# The lint set of ferricstore2, for every crate that ships and its tooling.
+# `packedgen` repeats it below with one difference: its lock-free slab needs
+# `unsafe`, so there it is denied outside the modules that
+# `architecture/policy.toml` lists. The architecture tests hold the two tables
+# to that one difference.
 [workspace.lints.rust]
-unsafe_code = "deny"
+unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"
-missing_docs = "warn"
+unused_must_use = "deny"
+missing_docs = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+bare_urls = "deny"
 
 [workspace.lints.clippy]
-all = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+excessive_nesting = "deny"
+cognitive_complexity = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
+unreachable = "deny"
+string_slice = "deny"
+get_unwrap = "deny"
+unwrap_in_result = "deny"
+let_underscore_must_use = "deny"
+mem_forget = "deny"
+exit = "deny"
+fallible_impl_from = "deny"
 undocumented_unsafe_blocks = "deny"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_docs = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+bare_urls = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+excessive_nesting = "deny"
+cognitive_complexity = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
+unreachable = "deny"
+string_slice = "deny"
+get_unwrap = "deny"
+unwrap_in_result = "deny"
+let_underscore_must_use = "deny"
+mem_forget = "deny"
+exit = "deny"
+fallible_impl_from = "deny"
+undocumented_unsafe_blocks = "deny"

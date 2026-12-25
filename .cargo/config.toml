@@ -1,0 +1,3 @@
+[alias]
+arch = "test -p packedgen-architecture-tests --locked"
+lint = "clippy -p packedgen -p packedgen-bytes -p packedgen-architecture-tests --all-targets --locked -- -D warnings"
