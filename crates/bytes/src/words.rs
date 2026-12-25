@@ -18,13 +18,28 @@ pub(crate) const fn words_for(bytes: usize) -> usize {
     bytes.div_ceil(WORD_BYTES)
 }
 
-/// The word of fewer than eight bytes, padded with zeros.
+/// The bytes past the last whole word of `bytes`, padded with zeros. How many
+/// there are changes from call to call, so a loop over them would often be
+/// mispredicted.
 #[inline]
 fn last_word(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .rev()
-        .fold(0, |word, byte| (word << 8) | u64::from(*byte))
+    let rest = bytes.len() % WORD_BYTES;
+    if let Some(last) = bytes.last_chunk() {
+        return u64::from_le_bytes(*last).unbounded_shr(bits(WORD_BYTES.wrapping_sub(rest)));
+    }
+    if let (Some(first), Some(last)) = (bytes.first_chunk(), bytes.last_chunk()) {
+        // Where the two halves overlap, they hold the same bytes.
+        let [first, last] = [first, last].map(|half| u64::from(u32::from_le_bytes(*half)));
+        return first | last.unbounded_shl(bits(rest.wrapping_sub(size_of::<u32>())));
+    }
+    let byte = |at| bytes.get(at).copied().unwrap_or_default();
+    u64::from_le_bytes([byte(0), byte(1), byte(2), 0, 0, 0, 0, 0])
+}
+
+/// The bits of up to eight bytes.
+#[inline]
+fn bits(bytes: usize) -> u32 {
+    u32::try_from(bytes).unwrap_or(0).wrapping_mul(u8::BITS)
 }
 
 /// Writes `bytes` over the start of `words`.
@@ -33,21 +48,23 @@ pub(crate) fn store(words: &[AtomicU64], bytes: &[u8]) {
     let (blocks, rest) = bytes.as_chunks::<BLOCK_BYTES>();
     let (word_blocks, _) = words.as_chunks::<BLOCK_WORDS>();
     for (block, words) in blocks.iter().zip(word_blocks) {
-        store_words(words, block);
+        store_whole(words, block);
     }
     let words = words.get(blocks.len().wrapping_mul(BLOCK_WORDS)..);
-    store_words(words.unwrap_or_default(), rest);
+    let words = store_whole(words.unwrap_or_default(), rest);
+    if let (Some(word), false) = (words.first(), bytes.len().is_multiple_of(WORD_BYTES)) {
+        word.store(last_word(bytes), Relaxed);
+    }
 }
 
+/// Writes the whole words of `bytes`, and returns the words after them.
 #[inline]
-fn store_words(words: &[AtomicU64], bytes: &[u8]) {
-    let (whole, rest) = bytes.as_chunks::<WORD_BYTES>();
+fn store_whole<'a>(words: &'a [AtomicU64], bytes: &[u8]) -> &'a [AtomicU64] {
+    let (whole, _) = bytes.as_chunks::<WORD_BYTES>();
     for (word, bytes) in words.iter().zip(whole) {
         word.store(u64::from_le_bytes(*bytes), Relaxed);
     }
-    if let (Some(word), false) = (words.get(whole.len()), rest.is_empty()) {
-        word.store(last_word(rest), Relaxed);
-    }
+    words.get(whole.len()..).unwrap_or_default()
 }
 
 /// Whether `words`, as [`store`] wrote them, hold exactly `bytes`.
@@ -59,7 +76,7 @@ pub(crate) fn hold(words: &[AtomicU64], bytes: &[u8]) -> bool {
         difference |= u64::from_le_bytes(*bytes) ^ word.load(Relaxed);
     }
     if let (Some(word), false) = (words.get(whole.len()), rest.is_empty()) {
-        difference |= last_word(rest) ^ word.load(Relaxed);
+        difference |= last_word(bytes) ^ word.load(Relaxed);
     }
     difference == 0
 }

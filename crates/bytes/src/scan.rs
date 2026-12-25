@@ -1,9 +1,10 @@
 //! Visiting entries in steps of bounded work.
 
 use std::hash::BuildHasher;
+use std::ops::Range;
 
 use crate::shard::Shard;
-use crate::{ByteCache, Info, Version};
+use crate::{ByteCache, Info, ValueBuffer, Version};
 
 /// Where a [`ByteCache::scan`] goes on.
 ///
@@ -67,35 +68,52 @@ impl Cursor {
 /// would take 16 PiB.
 const BUCKET_BITS: u32 = 48;
 
-/// An entry copied out of its shard.
+/// The entries of one step, copied out of their shard. Their keys share a
+/// buffer: the shard's lock is held meanwhile, so allocations must be few.
+#[derive(Default)]
 struct Seen {
-    key: Vec<u8>,
-    info: Info,
+    keys: Vec<u8>,
+    entries: Vec<(Range<usize>, Info)>,
 }
 
-/// Copies the entries of up to `buckets` buckets from `start` on, and returns
-/// them with how many buckets the shard has.
-fn collect(shard: &Shard, start: usize, buckets: usize) -> (Vec<Seen>, usize) {
-    shard.write(|_, table| {
-        let end = table.buckets.len().min(start.saturating_add(buckets));
-        let slots = (start..end).flat_map(|bucket| table.slots_of(bucket));
-        let seen = slots.filter_map(|slot| {
-            let (_, entry) = table.entry(slot)?;
-            let mut key = Vec::new();
-            entry.copy_key(&mut key);
-            let version = Version(entry.version());
-            let (expires_at, length) = (entry.expires_at(), entry.value_length());
-            Some(Seen {
-                key,
-                info: Info {
-                    version,
-                    expires_at,
-                    length,
-                },
-            })
-        });
-        (seen.collect(), table.buckets.len())
-    })
+/// Where the next key goes.
+struct KeyEnd<'a>(&'a mut Vec<u8>);
+
+impl ValueBuffer for KeyEnd<'_> {
+    fn room(&mut self, length: usize) -> &mut [u8] {
+        let start = self.0.len();
+        self.0.resize(start.saturating_add(length), 0);
+        self.0.get_mut(start..).unwrap_or_default()
+    }
+}
+
+impl Seen {
+    /// Copies the entries of up to `buckets` buckets from `start` on, instead
+    /// of those it held, and returns how many buckets the shard has.
+    fn collect(&mut self, shard: &Shard, start: usize, buckets: usize) -> usize {
+        self.keys.clear();
+        self.entries.clear();
+        shard.write(|_, table| {
+            let end = table.buckets.len().min(start.saturating_add(buckets));
+            let slots = (start..end).flat_map(|bucket| table.slots_of(bucket));
+            for (_, entry) in slots.filter_map(|slot| table.entry(slot)) {
+                let start = self.keys.len();
+                entry.copy_key(&mut KeyEnd(&mut self.keys));
+                let info = Info {
+                    version: Version(entry.version()),
+                    expires_at: entry.expires_at(),
+                    length: entry.value_length(),
+                };
+                self.entries.push((start..self.keys.len(), info));
+            }
+            table.buckets.len()
+        })
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&[u8], &Info)> {
+        let entries = self.entries.iter();
+        entries.filter_map(|(key, info)| Some((self.keys.get(key.clone())?, info)))
+    }
 }
 
 impl<S: BuildHasher> ByteCache<S> {
@@ -140,9 +158,10 @@ impl<S: BuildHasher> ByteCache<S> {
             mut bucket,
         } = cursor;
         let mut left = buckets.max(1);
+        let mut seen = Seen::default();
         while left != 0 {
-            let (seen, length) = collect(self.shards.get(shard)?, bucket, left);
-            for Seen { key, info } in seen.iter().filter(|seen| !keep(&seen.key, &seen.info)) {
+            let length = seen.collect(self.shards.get(shard)?, bucket, left);
+            for (key, info) in seen.iter().filter(|(key, info)| !keep(key, info)) {
                 self.remove_if(key, info.version);
             }
             let end = length.min(bucket.saturating_add(left));

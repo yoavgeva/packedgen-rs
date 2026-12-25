@@ -16,8 +16,9 @@ const DEFAULT_AVERAGE: usize = 128;
 const DEFAULT_LARGEST: usize = 16 << 10;
 const MIN_MEMORY: usize = 64 << 10;
 const MAX_SHARDS: usize = 512;
-/// How many of the largest entries a shard has room for by default...
-const LARGEST_PER_SHARD: usize = 8;
+/// How many of the largest entries a shard has room for by default, so that
+/// one fits into its probation ring...
+const LARGEST_PER_SHARD: usize = 12;
 /// ...and at least: a shard takes entries up to a quarter of its main ring.
 const LEAST_PER_SHARD: usize = 6;
 /// The least memory of a shard. Its fixed parts take about 1 KiB.
@@ -127,6 +128,10 @@ impl<S> ByteCacheBuilder<S> {
     /// of them takes less, as does every cache for values of 16 MiB or more:
     /// [`ByteCache::largest_entry`] says how much.
     ///
+    /// Storing an entry evicts as many small ones as its room takes, up to
+    /// about a millisecond's work for each megabyte. Other writers of its
+    /// shard wait meanwhile.
+    ///
     /// # Examples
     ///
     /// ```
@@ -146,6 +151,10 @@ impl<S> ByteCacheBuilder<S> {
     /// a time. The cache has fewer if they would be too small for the largest
     /// entry, or smaller than 8 KiB, and never more than 512. The default
     /// follows from the memory and the largest entry.
+    ///
+    /// An entry larger than a tenth of its shard has no room to wait until it is
+    /// read, so a scan of such entries pushes others out. The default leaves
+    /// enough room for the largest entry; many small shards may not.
     ///
     /// # Examples
     ///
@@ -224,20 +233,20 @@ impl<S> ByteCacheBuilder<S> {
 
     fn plan(&self) -> Plan {
         let largest = self.largest.min(MAX_KEY + MAX_VALUE);
-        let of = |shard: usize| power_of_two(self.memory / shard);
+        let of = |shard: usize| power_of_two(parts(self.memory, shard));
         let default = of(largest.saturating_mul(LARGEST_PER_SHARD).max(MIN_MEMORY));
         let most = of(largest.saturating_mul(LEAST_PER_SHARD).max(MIN_SHARD));
         let shards = self
             .shards
             .map_or(default, |asked| asked.min(MAX_SHARDS).next_power_of_two())
             .min(most);
-        let memory = (self.memory / shards).saturating_sub(size_of::<Shard>());
-        let entries = (memory / self.average.saturating_add(OVERHEAD)).max(SLOTS);
+        let memory = parts(self.memory, shards).saturating_sub(size_of::<Shard>());
+        let entries = parts(memory, self.average.saturating_add(OVERHEAD)).max(SLOTS);
         // Five slots for every four entries, in at least two buckets.
         let buckets = entries.saturating_mul(5).div_ceil(4 * SLOTS).max(2);
         let table = buckets.saturating_mul(size_of::<Bucket>());
         let fixed = table.saturating_add(entries.saturating_mul(2));
-        let words = memory.saturating_sub(fixed) / size_of::<u64>();
+        let words = parts(memory.saturating_sub(fixed), size_of::<u64>());
         Plan {
             shards,
             buckets,
@@ -245,6 +254,11 @@ impl<S> ByteCacheBuilder<S> {
             remembered: entries,
         }
     }
+}
+
+/// How many parts of `part` bytes, at least one, `bytes` hold.
+fn parts(bytes: usize, part: usize) -> usize {
+    bytes.checked_div(part).unwrap_or(0)
 }
 
 /// The largest power of two up to `count`, between 1 and [`MAX_SHARDS`].

@@ -126,7 +126,7 @@ impl<'a> Table<'a> {
                 Ok(found) => return Some((found, version)),
                 Err(copied) => copied,
             };
-            left = left.saturating_sub(copied / WORDS_PER_ATTEMPT + 1);
+            left = left.saturating_sub((copied / WORDS_PER_ATTEMPT).saturating_add(1));
         }
         None
     }

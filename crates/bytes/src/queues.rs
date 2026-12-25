@@ -188,7 +188,7 @@ impl Queues {
         self.filling &= self.main.fits(words);
         let to_main = self.filling
             || was.in_main
-            || words > self.probation.capacity() >> 2
+            || words > self.probation.capacity()
             || self.ghost.recall(hash);
         let lane = if to_main { Lane::Main } else { Lane::Probation };
         self.make_room(space, lane, words, &mut budget);

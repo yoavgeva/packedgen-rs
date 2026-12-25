@@ -10,7 +10,8 @@ wants its hot values in memory.
 - Entries lie side by side in one block of memory, with no allocation for
   each. An overwrite that fits reuses the entry's place.
 - Eviction is S3-FIFO, so a scan of cold keys doesn't push out the hot ones.
-  One write moves at most 64 entries and evicts what it needs room for.
+  This holds for entries up to a tenth of a shard, which by default is more
+  than the largest entry.
 - All of it is safe Rust. There is no background thread and no state outside
   the cache, so one process can own many of them.
 
@@ -77,8 +78,10 @@ fn main() -> Result<(), packedgen_bytes::OutOfMemory> {
 
 - Keys up to 65,535 bytes, values up to 16,777,215 bytes, and no entry larger
   than `largest_entry()`.
-- A write holds its shard's lock while it copies the value, and may move up to
-  256 KiB of other entries, or eight times its own size.
+- A write holds its shard's lock while it copies the value and makes room for
+  it. It moves at most 256 KiB of other entries, or eight times its own size,
+  and evicts as many as it needs room for: tens of thousands if a megabyte
+  replaces tiny ones, which takes about a millisecond.
 - 64-bit targets only.
 - A read copies its value. `ValueBuffer` lets it copy straight into memory of
   yours, such as a runtime's binary.

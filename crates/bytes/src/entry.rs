@@ -23,9 +23,10 @@ const MAX_SPARE: usize = 0xff;
 const EXPIRES: u64 = 1 << 48;
 const DEAD: u64 = 1 << 49;
 
+const PART_WORDS: usize = 32;
 /// Room for a part of a key. Hashers don't give the same hash for bytes that
 /// come in other parts, so all keys are hashed in parts of this size.
-pub(crate) type KeyPart = [u8; 256];
+pub(crate) type KeyPart = [u8; PART_WORDS * 8];
 
 /// The lengths and flags of an entry, in its first word.
 #[derive(Clone, Copy)]
@@ -244,10 +245,7 @@ impl<'a> Entry<'a> {
     pub(crate) fn key_in_parts(self, room: &mut KeyPart, mut each: impl FnMut(&[u8])) {
         let words = self.words.get(FIXED_WORDS..self.header.value_start());
         let mut left = self.header.key_length();
-        for words in words
-            .unwrap_or_default()
-            .chunks(size_of::<KeyPart>() / size_of::<u64>())
-        {
+        for words in words.unwrap_or_default().chunks(PART_WORDS) {
             let length = left.min(room.len());
             if let Some(part) = room.get_mut(..length) {
                 words::copy(words, part);

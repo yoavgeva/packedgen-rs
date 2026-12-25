@@ -102,15 +102,11 @@ fn a_write_passes_few_of_the_entries_that_were_removed() -> Checked {
 }
 
 /// The share of a read set of keys that stays while as many keys as the
-/// cache holds twice pass through it once.
-fn stays_through_a_scan(average: usize) -> Result<f64, crate::OutOfMemory> {
-    let cache = ByteCacheBuilder::new(2 << 20)
-        .average_entry(average)
-        .shards(1)
-        .build()?;
+/// cache holds eight times pass through it once.
+fn stays_through_a_scan(cache: &ByteCache, value: &[u8]) -> f64 {
     let mut key = 0;
     while cache.stats().evictions == 0 {
-        insert(&cache, key, &[7; 8]);
+        insert(cache, key, value);
         key += 1;
     }
     let capacity = key;
@@ -124,16 +120,16 @@ fn stays_through_a_scan(average: usize) -> Result<f64, crate::OutOfMemory> {
                     condition,
                     ..Options::default()
                 };
-                cache.insert(&key.to_le_bytes(), &[7; 8], options);
+                cache.insert(&key.to_le_bytes(), value, options);
             }
         }
     }
-    for cold in capacity..3 * capacity {
-        insert(&cache, cold, &[7; 8]);
+    for cold in capacity..9 * capacity {
+        insert(cache, cold, value);
     }
     let left = (0..hot).filter(|key| cache.info(&key.to_le_bytes(), 0).is_hit());
     let share = |count: u64| f64::from(u32::try_from(count).unwrap_or(0));
-    Ok(share(u64::try_from(left.count()).unwrap_or(0)) / share(hot))
+    share(u64::try_from(left.count()).unwrap_or(0)) / share(hot)
 }
 
 #[test]
@@ -141,8 +137,20 @@ fn a_scan_leaves_the_read_entries_whatever_limits_the_cache() -> Checked {
     // With 16 bytes for each entry, the memory is the limit. With 128, the
     // table is.
     for average in [16, 40, 128, 1_024] {
-        let left = stays_through_a_scan(average)?;
+        let builder = ByteCacheBuilder::new(2 << 20).average_entry(average);
+        let left = stays_through_a_scan(&builder.shards(1).build()?, &[7; 8]);
         assert!(left > 0.9, "average {average}: {left:.3} of the read keys");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_scan_leaves_the_read_entries_up_to_the_largest_size() -> Checked {
+    for value in [1_000, 4_000, 8_000, 12_000, 16_000] {
+        let builder = ByteCacheBuilder::new(8 << 20).largest_entry(16 << 10);
+        let left = stays_through_a_scan(&builder.build()?, &vec![7; value]);
+        println!("{value} {left:.3}");
+        assert!(left > 0.0, "{value} bytes: {left:.3} of the read keys");
     }
     Ok(())
 }

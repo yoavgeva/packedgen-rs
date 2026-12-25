@@ -6,6 +6,10 @@ never rebuilt, and eviction follows S3-FIFO. Its overhead beyond the key and
 value is about 28 requested bytes per entry at 1,000,000 entries. It depends
 on `parking_lot` and `foldhash` alone.
 
+[`packedgen-bytes`](crates/bytes) is a second cache, for byte keys and values
+only. It keeps them side by side in a fixed amount of memory, in safe Rust,
+for a store that has the truth on disk.
+
 The repository also holds research data structures, in the unpublished
 `packedgen-research` crate: packed generational maps, lock-free and
 lock-based concurrent maps, the byte-keyed `DirectPackedCache`, and
