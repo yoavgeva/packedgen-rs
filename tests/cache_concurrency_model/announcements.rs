@@ -201,6 +201,10 @@ fn an_announcement_made_afresh_and_then_reused_protects_both_pins() {
 }
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "minutes unoptimized; CI runs it with --release"
+)]
 fn an_eviction_never_covers_the_announcement_made_after_it() {
     // The reader is parked in the epoch before the current one, which the
     // first advance needs. It announces the current epoch while that advance
