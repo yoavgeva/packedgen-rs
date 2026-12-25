@@ -57,6 +57,11 @@ impl Header {
         Some(Self(self.0 | (u64::try_from(spare).ok()? << SPARE_SHIFT)))
     }
 
+    /// This header without spare words.
+    pub(crate) fn trimmed(self) -> Self {
+        Self(self.0 & !(u64::from(u8::MAX) << SPARE_SHIFT))
+    }
+
     #[inline]
     fn key_length(self) -> usize {
         field(self.0, 0, MAX_KEY)
@@ -176,13 +181,22 @@ impl<'a> Entry<'a> {
         Some(())
     }
 
-    /// Copies this entry's words to word `to` of `region`, first to last: a
-    /// target that overlaps the entry must start before it.
-    pub(crate) fn copy_to(self, region: &[AtomicU64], to: usize) {
-        let target = region.get(to..).unwrap_or_default();
-        for (word, into) in self.words.iter().zip(target) {
+    /// Copies this entry to word `to` of `region`, under a header with other
+    /// spare words. It goes first to last: a target that overlaps the entry
+    /// must start before it.
+    pub(crate) fn copy_to(self, region: &[AtomicU64], to: usize, header: Header) {
+        let mut target = region.get(to..).unwrap_or_default().iter();
+        if let Some(first) = target.next() {
+            first.store(header.0, Relaxed);
+        }
+        let used = self.words.iter().take(header.used()).skip(1);
+        for (word, into) in used.zip(target) {
             into.store(word.load(Relaxed), Relaxed);
         }
+    }
+
+    pub(crate) fn header(self) -> Header {
+        self.header
     }
 
     pub(crate) fn words(self) -> usize {

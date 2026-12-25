@@ -7,6 +7,10 @@ use crate::ring::Ring;
 use crate::sketch::Sketch;
 use crate::space::{Space, hash_of_entry};
 
+/// Batches that one write evicts to stay under the most entries. Words that
+/// removed entries left can fill all of them. The write then goes on anyway:
+/// the table has room for some more entries, and the next writes catch up.
+pub(crate) const MAX_BATCHES: usize = 16;
 /// Entries evicted together, so that the loads of their buckets overlap.
 const BATCH: usize = 8;
 /// A batch ends early once it holds one word in this many of its ring.
@@ -16,8 +20,12 @@ const BATCH_SHARE: usize = 64;
 /// it holds the lock for.
 const MAX_MOVED: usize = 64;
 /// The words that it may move, unless it writes a large entry itself. The last
-/// entry may exceed this by its own size.
+/// entry may exceed this by its own size, and so may the last that is moved
+/// only to close gaps.
 const MAX_MOVED_WORDS: usize = 32 << 10;
+/// Moves that only close gaps leave one part in this many for entries that
+/// were read.
+const KEPT: usize = 4;
 
 /// What a write needs from the entries it evicts.
 #[derive(Clone, Copy)]
@@ -26,20 +34,26 @@ pub(crate) enum Need {
     Slot,
     /// Room for this many words in the ring they leave.
     Words(usize),
+    /// As much room as moves alone make by closing gaps.
+    Spare,
 }
 
 /// What one write may still move.
 pub(crate) struct Budget {
     entries: usize,
     words: usize,
+    /// The words kept for entries that were read.
+    kept: usize,
 }
 
 impl Budget {
     /// For the write of an entry of `words` words.
     pub(crate) fn new(words: usize) -> Self {
+        let words = words.saturating_mul(8).max(MAX_MOVED_WORDS);
         Self {
             entries: MAX_MOVED,
-            words: words.saturating_mul(8).max(MAX_MOVED_WORDS),
+            words,
+            kept: words / KEPT,
         }
     }
 
@@ -47,9 +61,17 @@ impl Budget {
         self.entries == 0 || self.words == 0
     }
 
-    pub(crate) fn spend(&mut self, words: usize) {
+    /// Whether only the part is left that is kept for entries that were read.
+    pub(crate) fn is_low(&self) -> bool {
+        self.entries <= MAX_MOVED / KEPT || self.words <= self.kept
+    }
+
+    /// For moving an entry of `words` words. A move that only closes gaps, made
+    /// while the budget isn't low, leaves the part that is kept.
+    pub(crate) fn spend(&mut self, words: usize, closes_gaps: bool) {
+        let kept = if closes_gaps { self.kept } else { 0 };
         self.entries = self.entries.saturating_sub(1);
-        self.words = self.words.saturating_sub(words);
+        self.words = self.words.saturating_sub(words).max(kept);
     }
 }
 

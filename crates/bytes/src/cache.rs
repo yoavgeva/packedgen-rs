@@ -64,12 +64,16 @@ impl ByteCache {
 fn memory(shards: &[Shard]) -> Memory {
     shards.iter().fold(Memory::default(), |sum, shard| {
         let (table, entries) = shard.bytes();
-        let history = shard.write(|writer, _| writer.queues.ghost_bytes());
+        let (history, gaps) = shard.write(|writer, _| {
+            let queues = &writer.queues;
+            (queues.history_bytes(), queues.gap_bytes())
+        });
+        let fixed = size_of::<Shard>().saturating_add(gaps);
         Memory {
             entries: sum.entries.saturating_add(entries),
             table: sum.table.saturating_add(table),
             history: sum.history.saturating_add(history),
-            fixed: sum.fixed.saturating_add(size_of::<Shard>()),
+            fixed: sum.fixed.saturating_add(fixed),
         }
     })
 }

@@ -115,8 +115,8 @@ impl Bucket {
     #[inline]
     pub(crate) fn is_still(&self, version: u64) -> bool {
         // Pairs with the release fence that comes before every change of an
-        // entry's words: a reader that saw a changed word sees the version
-        // change that came before it.
+        // entry's words, or the release store that makes it: a reader that saw
+        // a changed word sees the version change that came before it.
         fence(Acquire);
         self.version.load(Relaxed) == version
     }

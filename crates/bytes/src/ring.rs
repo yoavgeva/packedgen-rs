@@ -1,4 +1,5 @@
-//! A ring of words that entries enter at the tail and leave at the head.
+//! A ring of words that entries enter at the tail, or in the gap of one that
+//! left early, and leave at the head.
 //! An entry never wraps: one that doesn't fit before the end starts over at
 //! the beginning. This keeps only positions; the words belong to the shard.
 
@@ -47,6 +48,11 @@ impl Ring {
         }
     }
 
+    /// The words of entries that left the table.
+    pub(crate) const fn dead(&self) -> usize {
+        self.dead
+    }
+
     /// The words that hold live entries.
     pub(crate) const fn live(&self) -> usize {
         self.used().wrapping_sub(self.dead)
@@ -87,7 +93,7 @@ impl Ring {
         Some(at)
     }
 
-    /// Where the oldest entry starts.
+    /// Where the entry at the head starts.
     pub(crate) const fn front(&self) -> Option<usize> {
         if self.entries == 0 {
             None
@@ -96,14 +102,15 @@ impl Ring {
         }
     }
 
-    /// Gives back the oldest entry's `words` words, which were dead if `dead`.
+    /// Gives back the `words` words of the entry at the head, which were dead
+    /// if `dead`.
     pub(crate) fn pop(&mut self, words: usize, dead: bool) {
         self.entries = self.entries.saturating_sub(1);
         if dead {
             self.dead = self.dead.saturating_sub(words);
         }
         if self.entries == 0 {
-            *self = Self::new(self.start, self.end);
+            *self = self.emptied();
             return;
         }
         self.head = self.head.wrapping_add(words);
@@ -116,5 +123,15 @@ impl Ring {
     /// Notes that an entry of `words` words inside left the table.
     pub(crate) fn died(&mut self, words: usize) {
         self.dead = self.dead.wrapping_add(words);
+    }
+
+    /// Notes that an entry took the `words` words that another had left.
+    pub(crate) fn revived(&mut self, words: usize) {
+        self.dead = self.dead.saturating_sub(words);
+    }
+
+    /// The same ring without entries.
+    pub(crate) const fn emptied(&self) -> Self {
+        Self::new(self.start, self.end)
     }
 }

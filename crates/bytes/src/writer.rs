@@ -70,11 +70,9 @@ impl Writer {
         // The old value is out of date, so it goes even if the new one can't
         // come.
         let was = found.map(|slot| self.queues.discard(table, slot));
-        let place = header.and_then(|header| {
-            let words = header.words();
-            self.queues.make_place(space, write.hash, words, was)
-        });
-        let (Some(header), Some(place)) = (header, place) else {
+        let place =
+            header.and_then(|header| self.queues.make_place(space, write.hash, header, was));
+        let Some((place, header)) = place else {
             table.arrive(write.hash);
             return Outcome::TooLarge;
         };

@@ -292,3 +292,29 @@ fn an_overwrite_of_another_size_keeps_the_entrys_standing() -> Checked {
     assert!(left > 900, "{left} of the read keys");
     Ok(())
 }
+
+/// Keys whose values change their length with every write, in a cache that
+/// has little more room than they need.
+#[test]
+fn values_that_change_their_length_hardly_cost_other_entries() -> Checked {
+    const KEYS: u32 = 20_000;
+    let mut seed = 7_u64;
+    let mut random = move |below: u32| {
+        seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        u32::try_from(seed >> 40).unwrap_or(0) % below
+    };
+    let builder = ByteCacheBuilder::new(2_300 << 10).average_entry(68);
+    let cache = builder.shards(1).build()?;
+    let mut write = |id: u32| {
+        let value = vec![7; usize::try_from(32 + random(65)).unwrap_or(0)];
+        stored(plain(&cache, &id.to_le_bytes(), &value)).map(drop)
+    };
+    (0..KEYS).try_for_each(&mut write)?;
+    assert_eq!(cache.stats().evictions, 0, "they fit at first");
+    for step in 0..10 * KEYS {
+        write(step.wrapping_mul(7_919) % KEYS)?;
+    }
+    let left = cache.len();
+    assert!(left > 19_400, "{left} of {KEYS} keys");
+    Ok(())
+}

@@ -178,6 +178,16 @@ impl<'a> Table<'a> {
         self.find_by(hash, |bucket, index| bucket.place(index) == place)
     }
 
+    /// The slot of the entry at `place`, wherever it is.
+    #[cold]
+    pub(crate) fn search_place(&self, place: usize) -> Option<Slot> {
+        let mut slots = (0..self.buckets.len()).flat_map(|bucket| self.slots_of(bucket));
+        slots.find(|slot| {
+            let bucket = self.bucket(*slot);
+            bucket.is_some_and(|bucket| bucket.place(slot.index) == place)
+        })
+    }
+
     fn find_by(&self, hash: u64, is_it: impl Fn(&Bucket, usize) -> bool) -> Option<Slot> {
         let probe = self.probe(hash);
         let home = self.buckets.get(probe.home)?;

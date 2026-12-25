@@ -3,7 +3,9 @@
 
 mod bucket;
 mod entry;
+mod gaps;
 mod ghost;
+mod layout;
 mod queues;
 mod ring;
 mod shifts;

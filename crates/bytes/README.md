@@ -113,8 +113,8 @@ calls: guards in `ShardedCache`, and overwrites in place through `entry` in
   are 17 to 20% slower, overwrites 40 to 46% faster, and inserts of new keys
   about 35% faster.
 - With one thread, inserts of new keys are as fast as in the other two.
-- Overwrites that change the size are slower, and need spare memory; see
-  [Limits](#limits).
+- Overwrites that change the size are about half as fast as those of the same
+  size, and cost a nearly full cache a few of its keys; see [Limits](#limits).
 
 Bytes per entry of a full cache of 200,000 entries, everything it requested
 included. What the allocator adds to each allocation of the other two is left
@@ -125,8 +125,8 @@ up to twice their size.
 |---:|---:|---:|---:|
 | 16 | 68 | 102 | 141 |
 | 64 | 117 | 150 | 189 |
-| 256 | 311 | 342 | 381 |
-| 1,024 | 1,083 | 1,110 | 1,149 |
+| 256 | 312 | 342 | 381 |
+| 1,024 | 1,086 | 1,110 | 1,149 |
 
 Hit rates, with room for the same number of entries, on the traces of the ARC
 paper:
@@ -156,19 +156,21 @@ cargo run --release -p packedgen-research --example hit_ratio_sim -- arc:OLTP.li
   than `largest_entry()`.
 - A write holds its shard's lock while it copies the value and makes room for
   it. It moves at most 256 KiB of other entries, or eight times its own size,
-  and the last of them may go over that by its own size. It evicts as many as it
-  needs room for: tens of thousands if a megabyte replaces tiny ones, which
-  takes about a millisecond.
+  and one or two of them may go over that by their own size. It evicts as many
+  as it needs room for: tens of thousands if a megabyte replaces tiny ones,
+  which takes about a millisecond.
 - A few keys are evicted before the cache is full. At nine tenths full it is
   about one in a million with small values. With 1 KB values it is one in 600 up
   to 128 MiB, where a shard holds only hundreds of entries and some fill up
   first. Closer to full it is more; at eight tenths there are none.
-- An overwrite that doesn't fit the entry's place leaves a gap, which is only
-  used again when the shard's writer comes around to it. Overwrites with lengths
-  between half and one and a half times the average evicted a fifth of the keys
-  of a cache that was nine tenths full. With 30% more memory it was one in
-  fifty, and with 50% more hardly any. If your values change their size often,
-  give the cache that much more.
+- An overwrite that doesn't fit the entry's place, or a removal, leaves a gap.
+  A later entry can take it if it fills at least three quarters of it, and all
+  but 2 KB of a large one. Once a sixteenth of the room is gaps, writes move
+  other entries together to close them. Overwrites with lengths between half and
+  one and a half times the average of 64 bytes evicted about 1% of the keys of a
+  cache that was nine tenths full, and hardly any with 10% more memory. Larger
+  values leave a shard with fewer entries, and gaps that fit less often: at nine
+  tenths full, it was about 4% with an average of 1 KB, and 9% with 12 KB.
 - An entry has no field for a version of your own. Append it to the value.
 - 64-bit targets only.
 - A read copies its value. `ValueBuffer` lets it copy straight into memory of

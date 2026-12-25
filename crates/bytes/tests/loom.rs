@@ -10,8 +10,14 @@ mod batch;
 mod bucket;
 #[path = "../src/entry.rs"]
 mod entry;
+#[path = "../src/gaps.rs"]
+mod gaps;
 #[path = "../src/ghost.rs"]
 mod ghost;
+#[path = "../src/history.rs"]
+mod history;
+#[path = "../src/queue.rs"]
+mod queue;
 #[path = "../src/queues.rs"]
 mod queues;
 #[path = "../src/ring.rs"]
@@ -153,6 +159,8 @@ use loom::thread::{self, JoinHandle};
 use bucket::Bucket;
 use entry::{Entry, Header};
 use ghost::Ghost;
+use history::History;
+use queue::Queue;
 use queues::Queues;
 use shard::Shard;
 use sketch::Sketch;
@@ -199,12 +207,18 @@ fn parts(buckets: usize, words: usize) -> (Box<[Bucket]>, Box<[AtomicU64]>) {
 
 /// A writer whose main ring has `main` words, and no probation.
 fn writer(main: usize) -> Writer {
+    writer_of(0, main)
+}
+
+/// A writer whose rings have this many words, probation first.
+fn writer_of(probation: usize, main: usize) -> Writer {
+    // Out of memory, as an allocation of the standard library would do.
+    let queue = |start, end| Queue::new(start, end).unwrap_or_else(|| std::process::abort());
     Writer::new(Queues::new(
-        main,
-        0,
+        queue(0, probation),
+        queue(probation, probation + main),
         30,
-        Ghost::default(),
-        Sketch::default(),
+        History::new(Ghost::default(), Sketch::default()),
     ))
 }
 
@@ -350,6 +364,88 @@ fn an_evicted_entry_is_seen_whole_or_not_at_all() {
         assert!(value(&shard, 1).is_none_or(|value| value == [10, 10]));
         join(writer);
         assert!(value(&shard, 1).is_none_or(|value| value == [10, 10]));
+        assert_eq!(value(&shard, 5), Some(vec![50, 50]));
+    });
+}
+
+fn place(shard: &Shard, key: u64) -> Option<usize> {
+    shard.write(|_, table| {
+        let slot = table.find(key, &key.to_le_bytes())?;
+        table.entry(slot).map(|(place, _)| place)
+    })
+}
+
+/// An entry that grows leaves a gap, and then the entry of another key, which
+/// grows too, takes it. A reader sees whole values of the key it asked for.
+#[test]
+fn an_entry_in_a_gap_is_not_taken_for_the_one_before() {
+    check_up_to(2, || {
+        let shard = shard(24);
+        set(&shard, 1, &[10, 10]);
+        set(&shard, 2, &[20]);
+        let gap = place(&shard, 1);
+        let writer = spawn(&shard, |shard| {
+            set(shard, 1, &[11, 11, 11]);
+            set(shard, 2, &[21, 21]);
+        });
+        let first = value(&shard, 1);
+        assert!(first.is_none_or(|value| value == [10, 10] || value == [11, 11, 11]));
+        let second = value(&shard, 2);
+        assert!(second.is_none_or(|value| value == [20] || value == [21, 21]));
+        join(writer);
+        assert_eq!(place(&shard, 2), gap);
+        assert_eq!(value(&shard, 1), Some(vec![11, 11, 11]));
+        assert_eq!(value(&shard, 2), Some(vec![21, 21]));
+    });
+}
+
+/// Two writers change the links of a gap that a reader still takes for an
+/// entry. Its version is where the links go, so the reader checks that too.
+#[test]
+fn links_are_not_taken_for_a_version() {
+    check_up_to(2, || {
+        let shard = shard(24);
+        for key in 1..=3 {
+            set(&shard, key, &[key * 10; 2]);
+        }
+        let removes = spawn(&shard, |shard| {
+            remove(shard, 1);
+            remove(shard, 2);
+        });
+        let writes = spawn(&shard, |shard| set(shard, 4, &[40, 40]));
+        if let Search::Found(found) = get(&shard, 1) {
+            assert_eq!(found, (vec![10, 10], 1));
+        }
+        join(removes);
+        join(writes);
+    });
+}
+
+/// An entry that was read while it waited moves into the gap that a removed
+/// one left. A reader always finds it, and sees the removed one whole or not
+/// at all.
+#[test]
+fn an_entry_that_moves_into_a_gap_is_always_found_whole() {
+    check_up_to(2, || {
+        let (buckets, region) = parts(2, 25);
+        let shard = Arc::new(Shard::new(buckets, region, writer_of(5, 20)));
+        // Four entries fill the main ring, so the fifth one waits.
+        for key in 1..=5 {
+            set(&shard, key, &[key * 10; 2]);
+        }
+        let (gap, waits) = (place(&shard, 1), place(&shard, 5));
+        assert_eq!((gap, waits), (Some(5), Some(0)));
+        for _ in 0..2 {
+            assert_eq!(value(&shard, 5), Some(vec![50, 50]));
+        }
+        let writer = spawn(&shard, |shard| {
+            remove(shard, 1);
+            set(shard, 6, &[60, 60]);
+        });
+        assert!(value(&shard, 1).is_none_or(|value| value == [10, 10]));
+        assert_eq!(value(&shard, 5), Some(vec![50, 50]));
+        join(writer);
+        assert_eq!((place(&shard, 5), place(&shard, 6)), (gap, waits));
         assert_eq!(value(&shard, 5), Some(vec![50, 50]));
     });
 }
