@@ -7,11 +7,12 @@ use crate::direct_epoch_protocol::{
     EPOCHS, enter_epoch, epoch_slot, leave_epoch, plan_epoch_advance,
 };
 use crate::{
-    ABSENT, Handshake, NEW, NO_RETIRED_EPOCH, OLD, join, lock, model_bounded, spawn_on, wait_until,
+    ABSENT, Handshake, NEW, NO_RETIRED_EPOCH, OLD, Owned, join, lock, model_bounded, spawn_on,
+    wait_until,
 };
 
 struct ModelState {
-    current_epoch: AtomicUsize,
+    current_epoch: Owned,
     reclaim_gate: Mutex<()>,
     mutator_activity: AtomicBool,
     mutator: AtomicBool,
@@ -25,7 +26,7 @@ struct ModelState {
 impl ModelState {
     fn new() -> Self {
         Self {
-            current_epoch: AtomicUsize::new(0),
+            current_epoch: Owned::new(0),
             reclaim_gate: Mutex::new(()),
             // Match production's real initial state. The first standalone
             // mutation must establish permanent observation under the gate.
@@ -121,7 +122,7 @@ impl ModelState {
         {
             return;
         }
-        let generation = self.current_epoch.load(Ordering::SeqCst);
+        let generation = self.current_epoch.own();
         let Some(advance) = plan_epoch_advance(generation, |epoch| {
             self.readers[epoch].fetch_add(0, Ordering::SeqCst) == 0
         }) else {
@@ -133,16 +134,7 @@ impl ModelState {
             self.retired_epoch
                 .store(NO_RETIRED_EPOCH, Ordering::Release);
         }
-        assert_eq!(
-            self.current_epoch.compare_exchange(
-                generation,
-                advance.next_generation,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ),
-            Ok(generation),
-            "the modeled collector is serialized"
-        );
+        self.current_epoch.replace(advance.next_generation);
     }
 }
 
