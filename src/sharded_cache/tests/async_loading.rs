@@ -1,6 +1,7 @@
 //! Loads awaited rather than blocked on.
 
 use super::*;
+use std::pin::pin;
 
 /// Pending once, then ready.
 struct YieldOnce(bool);
@@ -44,7 +45,7 @@ fn a_dropped_async_load_wakes_and_hands_the_key_to_a_waiter() {
     let mut context = Context::from_waker(&waker);
     let mut leader = Box::pin(cache.get_or_insert_async(&3, std::future::pending()));
     assert!(leader.as_mut().poll(&mut context).is_pending());
-    let mut waiter = Box::pin(cache.get_or_insert_async(&3, async { 30 }));
+    let mut waiter = pin!(cache.get_or_insert_async(&3, async { 30 }));
     assert!(waiter.as_mut().poll(&mut context).is_pending(), "it waits");
     let mut dropped = Box::pin(cache.get_or_insert_async(&3, async { 31 }));
     assert!(dropped.as_mut().poll(&mut context).is_pending());
@@ -97,12 +98,12 @@ fn a_failed_async_load_returns_its_error_and_hands_the_key_on() {
     let flag = Arc::new(WakeFlag::default());
     let waker = Waker::from(Arc::clone(&flag));
     let mut context = Context::from_waker(&waker);
-    let mut leader = Box::pin(cache.get_or_try_insert_async(&4, async {
+    let mut leader = pin!(cache.get_or_try_insert_async(&4, async {
         YieldOnce(false).await;
         Err("the load fails")
     }));
     assert!(leader.as_mut().poll(&mut context).is_pending());
-    let mut waiter = Box::pin(cache.get_or_try_insert_async(&4, async { Ok::<_, &str>(40) }));
+    let mut waiter = pin!(cache.get_or_try_insert_async(&4, async { Ok::<_, &str>(40) }));
     assert!(waiter.as_mut().poll(&mut context).is_pending());
     flag.take();
     assert_eq!(

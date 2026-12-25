@@ -65,6 +65,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(codspeed)'] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+# The nesting limit in clippy.toml is for the crates that ship.
+excessive_nesting = "allow"
 borrow_as_ptr = "warn"
 ptr_as_ptr = "warn"
 ptr_cast_constness = "warn"
