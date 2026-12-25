@@ -10,8 +10,14 @@ use crate::{CheckResult, Package, Policy};
 
 /// Clippy lints an exception may name, given a reason.
 const EXCEPTIONS: [&str; 1] = ["inline_always"];
+/// The same for tests: one that builds source files again, as the Loom models
+/// do, uses only a part of them.
+const TEST_EXCEPTIONS: [&str; 1] = ["dead_code"];
 /// The shortest reason that can say something.
 const REASON: usize = 12;
+/// The comment that would silence `archunit`, in two parts so that this file
+/// doesn't hold it.
+pub(crate) const DIRECTIVE: &str = concat!("// arch", "unit:");
 
 struct File<'a> {
     package: &'a Package,
@@ -43,7 +49,7 @@ pub(crate) fn check(
     if root && package.unsafe_modules.is_empty() && !syntax.attrs.iter().any(forbids_unsafe) {
         file.report("a crate root must declare #![forbid(unsafe_code)]");
     }
-    if text.contains("// archunit:") {
+    if text.contains(DIRECTIVE) {
         file.report("archunit directives are not allowed");
     }
     file.visit_file(&syntax);
@@ -124,7 +130,8 @@ impl File<'_> {
         if lint == "unsafe_code" && self.may_be_unsafe && lints.len() == 1 {
             return;
         }
-        if lints.len() != 1 || !reasoned || !EXCEPTIONS.contains(&lint) {
+        let reviewed = EXCEPTIONS.contains(&lint) || self.test && TEST_EXCEPTIONS.contains(&lint);
+        if lints.len() != 1 || !reasoned || !reviewed {
             self.report(format!("unreviewed lint exception: {}", lints.join(", ")));
         }
     }

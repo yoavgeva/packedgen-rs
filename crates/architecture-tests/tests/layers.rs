@@ -9,7 +9,12 @@ use packedgen_architecture_tests::{Package, Policy};
 fn failures(root: &Path, package: &Package) -> Result<Vec<ViolationKind>, Box<dyn Error>> {
     let mut rule = project_layers_in(root.join(&package.path));
     for layer in &package.layers {
-        rule = rule.layer(&layer.name).defined_by(&layer.files);
+        // The paths that archunit matches start at the workspace's root.
+        let files = match package.path.as_str() {
+            "." => layer.files.clone(),
+            path => format!("{path}/{}", layer.files),
+        };
+        rule = rule.layer(&layer.name).defined_by(&files);
     }
     for layer in &package.layers {
         let uses: Vec<_> = layer.uses.iter().map(String::as_str).collect();
