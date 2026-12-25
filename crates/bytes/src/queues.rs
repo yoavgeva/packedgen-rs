@@ -111,6 +111,12 @@ impl Queues {
         self.probation.entries() + self.main.entries()
     }
 
+    /// The words that new entries wait in.
+    #[cfg(test)]
+    pub(crate) fn waiting_room(&self) -> usize {
+        self.probation.capacity()
+    }
+
     pub(crate) fn counts(&self) -> Counts {
         self.counts
     }

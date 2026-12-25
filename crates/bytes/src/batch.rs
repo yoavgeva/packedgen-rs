@@ -15,7 +15,8 @@ const BATCH_SHARE: usize = 64;
 /// It then evicts the next ones even if they were read, which bounds the time
 /// it holds the lock for.
 const MAX_MOVED: usize = 64;
-/// The words that it may move, unless it writes a large entry itself.
+/// The words that it may move, unless it writes a large entry itself. The last
+/// entry may exceed this by its own size.
 const MAX_MOVED_WORDS: usize = 32 << 10;
 
 /// What a write needs from the entries it evicts.

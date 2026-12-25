@@ -3,6 +3,7 @@
 use std::hash::BuildHasher;
 use std::ops::Range;
 
+use crate::bucket::SLOTS;
 use crate::shard::Shard;
 use crate::{ByteCache, Info, ValueBuffer, Version};
 
@@ -68,6 +69,9 @@ impl Cursor {
 /// would take 16 PiB.
 const BUCKET_BITS: u32 = 48;
 
+/// The bytes of key that a scan reserves for each slot.
+const TYPICAL_KEY: usize = 32;
+
 /// The entries of one step, copied out of their shard. Their keys share a
 /// buffer: the shard's lock is held meanwhile, so allocations must be few.
 #[derive(Default)]
@@ -93,6 +97,14 @@ impl Seen {
     fn collect(&mut self, shard: &Shard, start: usize, buckets: usize) -> usize {
         self.keys.clear();
         self.entries.clear();
+        // Before the lock, so that the vectors seldom grow under it.
+        let length = shard.table().buckets.len();
+        let slots = length
+            .saturating_sub(start)
+            .min(buckets)
+            .saturating_mul(SLOTS);
+        self.entries.reserve(slots);
+        self.keys.reserve(slots.saturating_mul(TYPICAL_KEY));
         shard.write(|_, table| {
             let end = table.buckets.len().min(start.saturating_add(buckets));
             let slots = (start..end).flat_map(|bucket| table.slots_of(bucket));

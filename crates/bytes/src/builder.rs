@@ -19,7 +19,7 @@ const MIN_MEMORY: usize = 64 << 10;
 const MAX_SHARDS: usize = 512;
 /// How many of the largest entries a shard has room for by default, so that
 /// one fits into its probation ring...
-const LARGEST_PER_SHARD: usize = 12;
+const LARGEST_PER_SHARD: usize = 14;
 /// ...and at least: a shard takes entries up to a quarter of its main ring.
 const LEAST_PER_SHARD: usize = 6;
 /// The least memory of a shard. Its fixed parts take about 1 KiB.

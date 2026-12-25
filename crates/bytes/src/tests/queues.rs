@@ -149,8 +149,7 @@ fn a_scan_leaves_the_read_entries_up_to_the_largest_size() -> Checked {
     for value in [1_000, 4_000, 8_000, 12_000, 16_000] {
         let builder = ByteCacheBuilder::new(8 << 20).largest_entry(16 << 10);
         let left = stays_through_a_scan(&builder.build()?, &vec![7; value]);
-        println!("{value} {left:.3}");
-        assert!(left > 0.0, "{value} bytes: {left:.3} of the read keys");
+        assert!(left > 0.9, "{value} bytes: {left:.3} of the read keys");
     }
     Ok(())
 }
@@ -180,5 +179,21 @@ fn a_key_that_keeps_coming_back_takes_an_unread_entrys_place() -> Checked {
         stays,
         "a key that came 8 times left for keys that came once"
     );
+    Ok(())
+}
+
+#[test]
+fn by_default_the_largest_entry_has_room_to_wait_until_it_is_read() -> Checked {
+    for memory in [16 << 20, 24 << 20, 96 << 20, 100 << 20] {
+        for average in [1, 16, 128, 4_096] {
+            for largest in [512, 16 << 10, 64 << 10] {
+                let builder = ByteCacheBuilder::new(memory).average_entry(average);
+                let cache = builder.largest_entry(largest).build()?;
+                let room = cache.shards[0].write(|writer, _| writer.queues.waiting_room());
+                let case = format!("{memory} bytes, {average} on average, up to {largest}");
+                assert!(room * 8 > largest + 24, "{case}: {} bytes", room * 8);
+            }
+        }
+    }
     Ok(())
 }
