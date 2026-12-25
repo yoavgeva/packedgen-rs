@@ -108,7 +108,7 @@ and every read copies its value out.
   14% slower than there.
 - With 1 KB values, hits are 15 to 23% slower than in `ShardedCache`: a read
   copies word by word, which safe Rust requires here. Overwrites are still more
-  than 50% faster, and inserts about 40%.
+  than 50% faster, and inserts of new keys about 40%.
 - Linux in a virtual machine on this computer shows the same, except that
   inserts of new keys lead by 32%.
 
