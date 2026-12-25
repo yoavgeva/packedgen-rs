@@ -1,0 +1,139 @@
+{
+  "schema": 1,
+  "lints": [
+    "clippy::arithmetic_side_effects",
+    "clippy::indexing_slicing",
+    "clippy::panic_in_result_fn"
+  ],
+  "files": {
+    "src/direct_epoch_protocol.rs": {
+      "clippy::arithmetic_side_effects": 4
+    },
+    "src/sharded_arena/epochs.rs": {
+      "clippy::arithmetic_side_effects": 8,
+      "clippy::indexing_slicing": 3
+    },
+    "src/sharded_arena/epochs/advance.rs": {
+      "clippy::arithmetic_side_effects": 7,
+      "clippy::indexing_slicing": 5
+    },
+    "src/sharded_arena/reclaimed.rs": {
+      "clippy::indexing_slicing": 1
+    },
+    "src/sharded_arena/retired.rs": {
+      "clippy::arithmetic_side_effects": 7,
+      "clippy::indexing_slicing": 4
+    },
+    "src/sharded_arena/retired/ring.rs": {
+      "clippy::arithmetic_side_effects": 6,
+      "clippy::indexing_slicing": 2
+    },
+    "src/sharded_arena/slot_store.rs": {
+      "clippy::arithmetic_side_effects": 4
+    },
+    "src/sharded_arena/slot_store/depot.rs": {
+      "clippy::arithmetic_side_effects": 12
+    },
+    "src/sharded_arena/slot_store/directory.rs": {
+      "clippy::indexing_slicing": 3
+    },
+    "src/sharded_arena/slot_store/give.rs": {
+      "clippy::arithmetic_side_effects": 4,
+      "clippy::indexing_slicing": 3
+    },
+    "src/sharded_arena/slot_store/handles.rs": {
+      "clippy::arithmetic_side_effects": 2
+    },
+    "src/sharded_arena/slot_store/take.rs": {
+      "clippy::arithmetic_side_effects": 7,
+      "clippy::indexing_slicing": 2
+    },
+    "src/sharded_arena/slot_store/thread_stacks.rs": {
+      "clippy::arithmetic_side_effects": 1,
+      "clippy::indexing_slicing": 2
+    },
+    "src/sharded_cache.rs": {
+      "clippy::arithmetic_side_effects": 2,
+      "clippy::indexing_slicing": 2
+    },
+    "src/sharded_cache/bucket.rs": {
+      "clippy::arithmetic_side_effects": 6,
+      "clippy::indexing_slicing": 1
+    },
+    "src/sharded_cache/builder.rs": {
+      "clippy::arithmetic_side_effects": 8
+    },
+    "src/sharded_cache/clear.rs": {
+      "clippy::arithmetic_side_effects": 2
+    },
+    "src/sharded_cache/evict.rs": {
+      "clippy::arithmetic_side_effects": 9,
+      "clippy::indexing_slicing": 4
+    },
+    "src/sharded_cache/expiry.rs": {
+      "clippy::arithmetic_side_effects": 1
+    },
+    "src/sharded_cache/filters.rs": {
+      "clippy::arithmetic_side_effects": 15,
+      "clippy::indexing_slicing": 9
+    },
+    "src/sharded_cache/flight.rs": {
+      "clippy::arithmetic_side_effects": 1,
+      "clippy::indexing_slicing": 2
+    },
+    "src/sharded_cache/insert.rs": {
+      "clippy::arithmetic_side_effects": 1
+    },
+    "src/sharded_cache/insert_many.rs": {
+      "clippy::arithmetic_side_effects": 2,
+      "clippy::indexing_slicing": 1
+    },
+    "src/sharded_cache/iterate.rs": {
+      "clippy::arithmetic_side_effects": 1
+    },
+    "src/sharded_cache/loading.rs": {
+      "clippy::arithmetic_side_effects": 1,
+      "clippy::indexing_slicing": 6
+    },
+    "src/sharded_cache/main_queue.rs": {
+      "clippy::arithmetic_side_effects": 12,
+      "clippy::indexing_slicing": 8
+    },
+    "src/sharded_cache/place.rs": {
+      "clippy::arithmetic_side_effects": 10,
+      "clippy::indexing_slicing": 10
+    },
+    "src/sharded_cache/placeholder.rs": {
+      "clippy::indexing_slicing": 2
+    },
+    "src/sharded_cache/replace.rs": {
+      "clippy::arithmetic_side_effects": 1
+    },
+    "src/sharded_cache/resize.rs": {
+      "clippy::arithmetic_side_effects": 2
+    },
+    "src/sharded_cache/retire.rs": {
+      "clippy::arithmetic_side_effects": 2,
+      "clippy::indexing_slicing": 4
+    },
+    "src/sharded_cache/search.rs": {
+      "clippy::arithmetic_side_effects": 10,
+      "clippy::indexing_slicing": 5
+    },
+    "src/sharded_cache/shard.rs": {
+      "clippy::arithmetic_side_effects": 6
+    },
+    "src/sharded_cache/sketch.rs": {
+      "clippy::arithmetic_side_effects": 9,
+      "clippy::indexing_slicing": 3
+    },
+    "src/sharded_cache/stats.rs": {
+      "clippy::arithmetic_side_effects": 9,
+      "clippy::indexing_slicing": 1
+    },
+    "src/sharded_cache/writer.rs": {
+      "clippy::arithmetic_side_effects": 12,
+      "clippy::indexing_slicing": 2
+    }
+  }
+}
