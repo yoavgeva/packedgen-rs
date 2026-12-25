@@ -25,7 +25,8 @@ pub(crate) fn advise_huge_pages(start: *const u8, length: usize) {
             fn madvise(address: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
         }
         let first = start.addr().next_multiple_of(HUGE_PAGE);
-        let end = (start.addr() + length) / HUGE_PAGE * HUGE_PAGE;
+        let past = start.addr().wrapping_add(length);
+        let end = past.wrapping_sub(past % HUGE_PAGE);
         if end > first {
             // SAFETY: the range lies within an allocation the caller owns, and
             // the advice changes no contents. A failure is ignored: the pages
@@ -33,7 +34,7 @@ pub(crate) fn advise_huge_pages(start: *const u8, length: usize) {
             let _ = unsafe {
                 madvise(
                     start.cast_mut().with_addr(first).cast(),
-                    end - first,
+                    end.wrapping_sub(first),
                     MADV_HUGEPAGE,
                 )
             };

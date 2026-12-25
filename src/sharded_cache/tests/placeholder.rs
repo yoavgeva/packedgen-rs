@@ -1,6 +1,7 @@
 //! Loads through a placeholder guard.
 
 use super::*;
+use std::pin::pin;
 
 #[test]
 fn a_placeholder_guard_inserts_and_others_time_out_meanwhile() -> TestResult {
@@ -38,7 +39,7 @@ fn a_dropped_placeholder_guard_hands_the_key_to_a_waiter() -> TestResult {
     let GuardResult::Guard(guard) = cache.get_value_or_guard(&3, None) else {
         return Err("a missing key hands its caller the guard".into());
     };
-    let mut waiter = Box::pin(cache.get_value_or_guard_async(&3));
+    let mut waiter = pin!(cache.get_value_or_guard_async(&3));
     assert!(waiter.as_mut().poll(&mut context).is_pending(), "it waits");
     drop(guard);
     assert!(flag.take(), "abandoning the guard wakes the waiter");
@@ -46,7 +47,7 @@ fn a_dropped_placeholder_guard_hands_the_key_to_a_waiter() -> TestResult {
         return Err("the waiter takes the guard".into());
     };
     assert!(next.insert(30));
-    let mut hit = Box::pin(cache.get_value_or_guard_async(&3));
+    let mut hit = pin!(cache.get_value_or_guard_async(&3));
     assert!(matches!(
         hit.as_mut().poll(&mut context),
         Poll::Ready(Ok(30))

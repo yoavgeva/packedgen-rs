@@ -141,11 +141,8 @@ impl<T> RetiredSlots<T> {
             queue.next_foreign = next.wrapping_add(1);
             next
         });
-        let advance = if queue.unreported >= REPORT_EVERY {
-            epochs.note_retired(std::mem::take(&mut queue.unreported))
-        } else {
-            false
-        };
+        let advance = queue.unreported >= REPORT_EVERY
+            && epochs.note_retired(std::mem::take(&mut queue.unreported));
         drop(queue);
         if let Some(next) = foreign_queue {
             self.drain_foreign(own, next, generation, store);
