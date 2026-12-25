@@ -30,6 +30,13 @@ inherits = "release"
 debug = "line-tables-only"
 strip = "none"
 
+# The Loom models spend their time in the checker itself.
+[profile.dev.package.loom]
+opt-level = 3
+
+[profile.dev.package.generator]
+opt-level = 3
+
 [dependencies]
 foldhash = "0.2.0"
 parking_lot = "0.12"
