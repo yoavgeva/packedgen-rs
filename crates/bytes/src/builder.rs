@@ -20,8 +20,9 @@ const MAX_SHARDS: usize = 512;
 /// How many of the largest entries a shard has room for by default, so that
 /// one fits into its probation ring...
 const LARGEST_PER_SHARD: usize = 14;
-/// ...and at least: a shard takes entries up to a quarter of its main ring.
-const LEAST_PER_SHARD: usize = 6;
+/// ...and at least: a shard takes entries up to a quarter of its main ring, and
+/// its table takes up to a third of its memory if entries are tiny.
+const LEAST_PER_SHARD: usize = 8;
 /// The least memory of a shard. Its fixed parts take about 1 KiB.
 const MIN_SHARD: usize = 8 << 10;
 /// The bytes of an entry besides its key and value: its header, half a word
@@ -112,7 +113,7 @@ impl ByteCacheBuilder {
 impl<S> ByteCacheBuilder<S> {
     /// The bytes of a typical key and value together; 128 by default. This
     /// sizes the table. If entries turn out smaller, the table fills before
-    /// the memory does; if larger, about ten bytes for each expected entry
+    /// the memory does; if larger, up to 13 bytes for each expected entry
     /// stay unused. When unsure, guess low.
     ///
     /// # Examples
@@ -132,7 +133,7 @@ impl<S> ByteCacheBuilder<S> {
 
     /// The bytes of the largest key and value together that the cache must
     /// take; 16 KiB by default. It limits the number of shards, since each
-    /// must have room for several of these. A cache with less memory than six
+    /// must have room for several of these. A cache with less memory than eight
     /// of them takes less, as does every cache for values of 16 MiB or more:
     /// [`ByteCache::largest_entry`] says how much.
     ///
@@ -160,9 +161,10 @@ impl<S> ByteCacheBuilder<S> {
     /// entry, or smaller than 8 KiB, and never more than 512. The default
     /// follows from the memory and the largest entry.
     ///
-    /// An entry larger than a tenth of its shard has no room to wait until it is
-    /// read, so a scan of such entries pushes others out. The default leaves
-    /// enough room for the largest entry; many small shards may not.
+    /// An entry larger than [`largest_entry`](Self::largest_entry), or than
+    /// about a twelfth of its shard, has no room to wait until it is read, so a
+    /// scan of such entries pushes others out. The default leaves enough room
+    /// if the memory is at least 14 times the largest entry.
     ///
     /// # Examples
     ///
@@ -181,6 +183,10 @@ impl<S> ByteCacheBuilder<S> {
     }
 
     /// Hashes keys with `hasher` instead of a seeded foldhash.
+    ///
+    /// All 64 bits of its hashes must be well mixed. With a 32-bit hash such as
+    /// CRC32, or integer keys used as their own hash, the cache still works, but
+    /// keeps the wrong entries.
     ///
     /// # Examples
     ///

@@ -8,8 +8,10 @@ use std::hint::black_box;
 const COUNTERS_PER_ENTRY: usize = 8;
 const WORDS: usize = 8;
 const COUNTERS_PER_LINE: usize = WORDS * 16;
-/// One in this many evictions halves the next word's counters.
-const AGING: usize = 16;
+/// Every counter halves once in this many departures for each entry...
+const AGING: usize = 8;
+/// ...and one departure halves the counters of this many words at most.
+const MOST_HALVED: usize = 64;
 const HALVES: u64 = 0x7777_7777_7777_7777;
 
 /// The counters of a cache line. A key's two lie in different words of it.
@@ -26,7 +28,10 @@ struct Counters {
 #[derive(Default)]
 pub(crate) struct Sketch {
     lines: Box<[Line]>,
-    evictions: usize,
+    /// The word that was halved last.
+    turn: usize,
+    /// What departures have paid towards the next word.
+    credit: usize,
 }
 
 impl Sketch {
@@ -39,7 +44,8 @@ impl Sketch {
         lines.resize(length, Line([0; WORDS]));
         Some(Self {
             lines: lines.into_boxed_slice(),
-            evictions: 0,
+            turn: 0,
+            credit: 0,
         })
     }
 
@@ -111,18 +117,25 @@ impl Sketch {
         black_box(line.is_some_and(|line| line.0[0] == 0));
     }
 
-    /// Notes that an entry left. Every counter halves once in a while.
-    pub(crate) fn age(&mut self) {
-        self.evictions = self.evictions.wrapping_add(1);
-        if self.evictions.is_multiple_of(AGING) {
-            let words = self.lines.len().wrapping_mul(WORDS);
-            let turn = self.evictions / AGING;
-            let word = turn.checked_rem(words).unwrap_or(0);
-            let line = self.lines.get_mut(word / WORDS);
-            if let Some(word) = line.and_then(|line| line.0.get_mut(word % WORDS)) {
+    /// Notes that an entry left, and that `entries` were there. They set the
+    /// pace, not the number the sketch was made for: if entries are larger than
+    /// expected, there are fewer.
+    pub(crate) fn age(&mut self, entries: usize) {
+        let words = self.lines.len().wrapping_mul(WORDS);
+        let price = entries.max(1).saturating_mul(AGING);
+        self.credit = self.credit.saturating_add(words);
+        for _ in 0..MOST_HALVED {
+            if self.credit < price {
+                return;
+            }
+            self.credit = self.credit.saturating_sub(price);
+            self.turn = self.turn.wrapping_add(1).checked_rem(words).unwrap_or(0);
+            let line = self.lines.get_mut(self.turn / WORDS);
+            if let Some(word) = line.and_then(|line| line.0.get_mut(self.turn % WORDS)) {
                 *word = (*word >> 1) & HALVES;
             }
         }
+        self.credit = 0;
     }
 
     pub(crate) fn clear(&mut self) {

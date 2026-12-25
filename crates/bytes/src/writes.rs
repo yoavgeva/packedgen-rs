@@ -51,7 +51,8 @@ impl<S: BuildHasher> ByteCache<S> {
     /// Returns false if the key has no entry.
     ///
     /// An entry that was written without a deadline may have to move to make
-    /// room for one, which copies its value.
+    /// room for one, which copies its value through a temporary allocation of
+    /// the same size.
     ///
     /// # Examples
     ///

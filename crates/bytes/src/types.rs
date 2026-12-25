@@ -280,9 +280,9 @@ pub enum Condition {
     /// named it since the lookup that returned this vacancy, not even one
     /// that failed for want of an entry.
     ///
-    /// A key that enters the cache meanwhile can have the same effect by
-    /// chance, with odds of about eight to the number of entries. The caller
-    /// then keeps the value it has and lets a later read fill the cache.
+    /// A write or removal of another key meanwhile can have the same effect by
+    /// chance, with odds of about eight to the number of entries for each. The
+    /// caller then keeps the value it has and lets a later read fill the cache.
     Vacant(Vacancy),
 }
 

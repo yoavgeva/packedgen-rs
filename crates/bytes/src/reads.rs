@@ -19,7 +19,8 @@ impl<S: BuildHasher> ByteCache<S> {
     /// Copies the value of `key` into `value`, if it is here and has not
     /// expired at `now`, and counts the entry as read.
     ///
-    /// This takes no lock unless writers keep changing the same few entries.
+    /// This takes no lock, unless a writer keeps changing the same few entries,
+    /// or takes longer than about a microsecond to write one of 16 KB or more.
     /// After 64 attempts, or 256 KiB copied in vain, it waits for the shard's
     /// writer.
     ///

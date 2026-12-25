@@ -34,6 +34,10 @@ const MARGIN: u32 = 2;
 const MAX_BATCHES: usize = 16;
 /// The entries that the average count of main's victims spans.
 const VICTIMS: u32 = 16;
+/// ...and it falls by one part in [`VICTIMS`] each time that probation evicted
+/// this many. A main ring that lets nothing in evicts nothing, so keys that
+/// nobody reads any more would otherwise keep the average up, and their places.
+const EASING: u32 = 512;
 
 /// What a shard counted since it was built.
 #[derive(Clone, Copy, Debug, Default)]
@@ -51,6 +55,8 @@ pub(crate) struct Queues {
     /// The average count of the keys that main evicted lately, times
     /// [`VICTIMS`].
     victim_counts: u32,
+    /// How many entries probation evicted.
+    unread: u32,
     entries: usize,
     max_entries: usize,
     /// Whether main has never been full: until then, entries skip probation.
@@ -89,6 +95,7 @@ impl Queues {
             ghost,
             sketch,
             victim_counts: 0,
+            unread: 0,
             entries: 0,
             max_entries: max_entries.max(1),
             filling: true,
@@ -307,6 +314,7 @@ impl Queues {
     }
 
     /// How often the keys that main evicted lately were counted, on average.
+    /// It is rounded up, and about one too high.
     fn victim_count(&self) -> u32 {
         self.victim_counts.div_ceil(VICTIMS)
     }
@@ -328,15 +336,18 @@ impl Queues {
 
     /// Takes the entry at the head of a ring out of the cache.
     fn expel<S>(&mut self, space: &Space<'_, S>, lane: Lane, slot: Slot, victim: &Victim) {
+        let expired = is_expired(&space.table, slot, space.now);
         let counts = &mut self.counts;
-        if is_expired(&space.table, slot, space.now) {
+        if expired {
             counts.expirations = counts.expirations.wrapping_add(1);
         } else {
             counts.evictions = counts.evictions.wrapping_add(1);
-            self.sketch.age();
-            if let Some(hash) = victim.hash {
-                self.remember(lane, hash);
-            }
+        }
+        self.sketch.age(self.entries);
+        // An entry that expired in probation says nothing of its key. In main,
+        // it still shows what a place there takes.
+        if let Some(hash) = victim.hash.filter(|_| !expired || lane == Lane::Main) {
+            self.remember(lane, hash);
         }
         space.table.leave(slot);
         self.ring(lane).pop(victim.words, false);
@@ -348,6 +359,11 @@ impl Queues {
     fn remember(&mut self, lane: Lane, hash: u64) {
         if lane == Lane::Probation {
             self.ghost.remember(hash);
+            self.unread = self.unread.wrapping_add(1);
+            if self.unread.is_multiple_of(EASING) {
+                let part = self.victim_counts.div_ceil(VICTIMS);
+                self.victim_counts = self.victim_counts.saturating_sub(part);
+            }
             return;
         }
         let left = self

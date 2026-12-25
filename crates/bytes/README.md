@@ -4,11 +4,12 @@ A concurrent cache for byte keys and values, in a fixed amount of memory. It
 is made for a store that keeps the truth elsewhere, on disk for example, and
 wants its hot values in memory.
 
-- Reads take no lock, unless writers keep changing the same few entries. Then
-  a read waits for the shard's writer after 64 attempts, or fewer if the value
-  is large.
+- Reads take no lock, unless a writer keeps changing the same few entries, or
+  takes longer than about a microsecond to write one of 16 KB or more. Then a
+  read waits for the shard's writer after 64 attempts, or fewer if the value is
+  large.
 - Entries lie side by side in one block of memory, with no allocation for
-  each. An overwrite that fits reuses the entry's place.
+  each. An overwrite of about the same size reuses the entry's place.
 - Eviction is S3-FIFO with TinyLFU's counts of how often each key comes back,
   so a scan of cold keys doesn't push out the hot ones. With the default
   number of shards this holds up to the largest entry, if the memory is at
@@ -53,14 +54,23 @@ fn main() -> Result<(), packedgen_bytes::OutOfMemory> {
 
 ## What the store must do itself
 
-- **Change the disk first, then the cache, for each write.** `insert`,
-  `remove`, `expire`, and their conditional forms outdate every vacancy that a
-  reader saw for the key before, even when they find no entry. A reader that
-  misses after that finds the new value on disk.
+- **Change the disk first, then the cache, for each write.** The disk includes
+  any index that a read goes through: it must show the write before the cache
+  is told. `insert`, `remove`, `expire`, and their conditional forms outdate
+  every vacancy that a reader saw for the key before, even when they find no
+  entry; only a fill that fails doesn't.
+- **Ask the index after the miss, not before.** A reader that misses then finds
+  the new value on disk. An offset from before the miss can bring an old value
+  back.
 - **Order the writers of one key.** If two threads write the same key, the
   cache keeps the value that reached it last, which may not be the one that
   reached the disk last. Hold one lock over both steps, or let writers only
   `remove` the key and leave the insert to the next reader's fill.
+- **Lock the fill too, if reads must never go back.** No read returns a value
+  older than a write that finished before the read began. But while a write is
+  between the disk and the cache, one read can return the new value and a later
+  one the old. To rule that out, hold the key's lock over both steps of a write,
+  and over a fill's read from disk and its insert.
 - **Remove the key after `Outcome::Changed`**, or after a `remove_if` or
   `expire_if` that returned false, if the disk changed already. The cache may
   hold what another writer or a late fill put there.
@@ -73,7 +83,9 @@ fn main() -> Result<(), packedgen_bytes::OutOfMemory> {
   reported, not removed, and take up room until eviction comes to them;
   `scan` removes them in steps of bounded work.
 - **Rebuild to resize.** The memory is fixed when the cache is built.
-  Versions, vacancies, and cursors mean nothing to the new cache.
+  Versions, vacancies, and cursors mean nothing to the new cache. If the store
+  swaps caches while in use, a writer must look up the current cache after it
+  changed the disk, not before, or the new cache can keep an old value.
 
 ## Speed and memory
 
@@ -84,23 +96,26 @@ and every read copies its value out.
 
 | | packedgen-bytes | `ShardedCache` | `quick_cache` 0.7 |
 |---|---:|---:|---:|
-| Reads that hit | 104 | 56 | 57 |
-| Reads that miss | 463 | 462 | 111 |
-| Overwrites | 54 | 21 | 20 |
-| Nine hits per overwrite | 93 | 48 | 45 |
-| New keys into a full cache | 26 | 16 | 20 |
-| Zipf reads, an insert per miss | 70 | 46 | 38 |
+| Reads that hit | 112 | 57 | 59 |
+| Reads that miss | 483 | 456 | 122 |
+| Overwrites | 56 | 22 | 22 |
+| Nine hits per overwrite | 95 | 50 | 48 |
+| New keys into a full cache | 26 | 18 | 21 |
+| Zipf reads, an insert per miss | 72 | 47 | 40 |
 
 - With `lto = "fat"` and one codegen unit, `ShardedCache` reads faster. The
-  lead on hits is then 35%, and misses are 15% slower than there.
-- With 1 KB values, hits are 18% slower than in `ShardedCache`, or 23% with
-  those settings: a read copies word by word, which safe Rust requires here.
-  Overwrites and inserts are still more than 50% faster.
+  lead on hits is then 30 to 46%, against 80 to 95% above, and misses are about
+  14% slower than there.
+- With 1 KB values, hits are 15 to 23% slower than in `ShardedCache`: a read
+  copies word by word, which safe Rust requires here. Overwrites are still more
+  than 50% faster, and inserts about 40%.
 - Linux in a virtual machine on this computer shows the same, except that
   inserts of new keys lead by 32%.
 
-Bytes per entry of a full cache, everything it requested included. What the
-allocator adds to each allocation of the other two is left out.
+Bytes per entry of a full cache of 200,000 entries, everything it requested
+included. What the allocator adds to each allocation of the other two is left
+out. `quick_cache` takes 28 bytes less with a million entries, as it grows in
+steps.
 
 | Value | packedgen-bytes | `ShardedCache` | `quick_cache` 0.7 |
 |---:|---:|---:|---:|
@@ -109,17 +124,26 @@ allocator adds to each allocation of the other two is left out.
 | 256 | 311 | 358 | 435 |
 | 1,024 | 1,083 | 1,126 | 1,203 |
 
-With room for the same number of entries, the hit rate on eight replays of the
-OLTP, P3, DS1, and S3 traces is at most 1.4 points below `ShardedCache`'s, and
-between 0.6 points below and 4.6 above `quick_cache`'s. In the same memory,
-more entries fit.
+Hit rates, with room for the same number of entries, on the traces of the ARC
+paper:
+
+- OLTP (2,000 and 20,000 entries), P3 (50,000 and 400,000), DS1 (1,000,000), and
+  S3 (100,000, 400,000, and 800,000) served to tune the policy. There it is up
+  to 1.5 points below `ShardedCache`, and between 0.9 below and 4.8 above
+  `quick_cache`.
+- On nine replays of P1, P6, P8, P12, S1, and S2 it is between 2.1 points below
+  and 1.4 above `ShardedCache`, and between 2.2 below and 8.6 above
+  `quick_cache`.
+
+In the same memory more entries fit: 42% more than in `ShardedCache` with
+64-byte values.
 
 To repeat it:
 
 ```text
 cargo run --release -p packedgen-research --example byte_cache_compare -- 8 64 1000000
 cargo run --release -p packedgen-research --example byte_cache_memory
-cargo run --release -p packedgen-research --example hit_ratio_sim -- arc:OLTP.lis 2000 0 7 bytes sharded quick
+cargo run --release -p packedgen-research --example hit_ratio_sim -- arc:OLTP.lis 2000 0 7 bytes sharded quick-sync
 ```
 
 ## Limits
@@ -128,12 +152,14 @@ cargo run --release -p packedgen-research --example hit_ratio_sim -- arc:OLTP.li
   than `largest_entry()`.
 - A write holds its shard's lock while it copies the value and makes room for
   it. It moves at most 256 KiB of other entries, or eight times its own size,
-  and evicts as many as it needs room for: tens of thousands if a megabyte
-  replaces tiny ones, which takes about a millisecond.
-- A few keys are evicted before the cache is full: about one in a million
-  because both of its buckets in the hash table are full, and more where a
-  shard holds only hundreds of entries, as some shards then fill up first. With
-  1 KB values and the cache nine tenths full, that is one key in 10,000.
+  and the last of them may go over that by its own size. It evicts as many as it
+  needs room for: tens of thousands if a megabyte replaces tiny ones, which
+  takes about a millisecond.
+- A few keys are evicted before the cache is full. At nine tenths full it is
+  about one in a million with small values. With 1 KB values it is one in 600 up
+  to 128 MiB, where a shard holds only hundreds of entries and some fill up
+  first. Closer to full it is more; at eight tenths there are none.
+- An entry has no field for a version of your own. Append it to the value.
 - 64-bit targets only.
 - A read copies its value. `ValueBuffer` lets it copy straight into memory of
   yours, such as a runtime's binary.

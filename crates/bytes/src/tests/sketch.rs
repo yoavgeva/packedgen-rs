@@ -48,17 +48,20 @@ fn a_frequent_key_leaves_the_counts_of_others_alone() -> Checked {
 }
 
 #[test]
-fn every_count_halves_after_eight_evictions_for_each_entry() -> Checked {
-    let mut sketch = Sketch::new(1_024).ok_or("no memory")?;
-    for _ in 0..9 {
-        (0..50).for_each(|key| _ = sketch.increment(hash(key)));
-    }
-    for _ in 0..8 * 1_024 {
-        sketch.age();
-    }
-    for key in 0..50 {
-        let count = sketch.estimate(hash(key));
-        assert!((4..=5).contains(&count), "{count}");
+fn every_count_halves_after_eight_departures_for_each_entry() -> Checked {
+    // As many entries as expected, a tenth, and three times as many.
+    for entries in [1_024, 100, 3_072] {
+        let mut sketch = Sketch::new(1_024).ok_or("no memory")?;
+        for _ in 0..9 {
+            (0..50).for_each(|key| _ = sketch.increment(hash(key)));
+        }
+        for _ in 0..8 * entries {
+            sketch.age(entries);
+        }
+        for key in 0..50 {
+            let count = sketch.estimate(hash(key));
+            assert!((4..=5).contains(&count), "{count} with {entries} entries");
+        }
     }
     Ok(())
 }
@@ -67,7 +70,7 @@ fn every_count_halves_after_eight_evictions_for_each_entry() -> Checked {
 fn a_sketch_without_counters_counts_nothing() {
     let mut sketch = Sketch::default();
     sketch.increment(5);
-    sketch.age();
+    sketch.age(0);
     assert_eq!(sketch.estimate(5), 0);
     assert_eq!(sketch.bytes(), 0);
     assert!(Sketch::new(usize::MAX >> 3).is_none());

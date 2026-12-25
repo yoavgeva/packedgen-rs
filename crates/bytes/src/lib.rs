@@ -5,10 +5,11 @@
 //! wants its hot values in memory:
 //!
 //! - **Reads take no lock.** They copy the value out and check that no writer
-//!   changed it meanwhile. Only a read that writers disturb again and again
-//!   waits for the shard's lock.
+//!   changed it meanwhile. Only if a writer keeps changing the same few
+//!   entries, or is busy with a large one, does a read wait for its lock.
 //! - **Entries live in one block of memory**, key and value side by side, with
-//!   no allocation for each. An overwrite that fits reuses the entry's place.
+//!   no allocation for each. An overwrite of about the same size reuses the
+//!   entry's place.
 //! - **The caller passes the time**, in any unit, so expiry follows the
 //!   store's own clock. An expired entry is reported, never returned.
 //! - **Writes can be conditional.** A lookup that misses returns a

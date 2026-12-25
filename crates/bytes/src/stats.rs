@@ -22,7 +22,8 @@ pub struct Stats {
     pub live_bytes: usize,
     /// Entries evicted for room, since the cache was built.
     pub evictions: u64,
-    /// Expired entries evicted, since the cache was built.
+    /// Expired entries evicted, since the cache was built. `evictions` doesn't
+    /// count them.
     pub expirations: u64,
 }
 

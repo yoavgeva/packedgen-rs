@@ -69,6 +69,9 @@ impl Cursor {
 /// would take 16 PiB.
 const BUCKET_BITS: u32 = 48;
 
+/// The most buckets that a scan copies at once: it holds the shard's lock
+/// meanwhile.
+const MOST_BUCKETS: usize = 1 << 10;
 /// The bytes of key that a scan reserves for each slot.
 const TYPICAL_KEY: usize = 32;
 
@@ -172,11 +175,12 @@ impl<S: BuildHasher> ByteCache<S> {
         let mut left = buckets.max(1);
         let mut seen = Seen::default();
         while left != 0 {
-            let length = seen.collect(self.shards.get(shard)?, bucket, left);
+            let step = left.min(MOST_BUCKETS);
+            let length = seen.collect(self.shards.get(shard)?, bucket, step);
             for (key, info) in seen.iter().filter(|(key, info)| !keep(key, info)) {
                 self.remove_if(key, info.version);
             }
-            let end = length.min(bucket.saturating_add(left));
+            let end = length.min(bucket.saturating_add(step));
             left = left.saturating_sub(end.saturating_sub(bucket).max(1));
             bucket = end;
             if bucket >= length {

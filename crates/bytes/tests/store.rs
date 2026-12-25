@@ -211,17 +211,61 @@ fn versions_vacancies_and_cursors_travel_as_bits() -> Checked {
 
 #[test]
 fn a_shard_count_never_breaks_the_budget_or_the_largest_entry() -> Checked {
-    for memory in [64 << 10, 256 << 10, 1 << 20, 16 << 20] {
-        for shards in [1, 7, 32, 128, 512, usize::MAX] {
-            for largest in [100, 1_000, 10_000] {
-                let builder = ByteCacheBuilder::new(memory).largest_entry(largest);
-                let cache = builder.shards(shards).build()?;
-                let case = format!("{memory} bytes, {shards} shards, {largest}");
-                assert!(cache.memory().total() <= memory, "{case}");
-                assert!(cache.largest_entry() >= largest, "{case}");
+    let check = |memory: usize, average: usize, largest: usize| -> Checked {
+        let builder = ByteCacheBuilder::new(memory).average_entry(average);
+        let builder = builder.largest_entry(largest);
+        let shards = [1, 7, 32, 128, 512, usize::MAX].map(|most| builder.clone().shards(most));
+        for builder in shards.into_iter().chain([builder]) {
+            let case = format!("{builder:?}");
+            let cache = builder.build()?;
+            assert!(cache.memory().total() <= memory, "{case}");
+            // A cache of less than eight of them takes less.
+            let takes = cache.largest_entry();
+            assert!(takes >= largest || memory < 8 * largest, "{takes}: {case}");
+        }
+        Ok(())
+    };
+    for memory in [64 << 10, 70_136, 145_554, 256 << 10, 1 << 20, 16 << 20] {
+        for average in [1, 16, 128, 4_096] {
+            for largest in [100, 1_000, 1_239, 10_000, memory / 8] {
+                check(memory, average, largest)?;
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_cleared_cache_takes_no_fill_from_before() -> Checked {
+    let cache = ByteCache::new(1 << 20)?;
+    let Lookup::Miss(vacancy) = cache.info(b"k", 0) else {
+        return Err("an empty cache has the key".into());
+    };
+    cache.clear();
+    let condition = Condition::Vacant(vacancy);
+    let fill = Options {
+        condition,
+        ..Options::default()
+    };
+    assert_eq!(cache.insert(b"k", b"old", fill), Outcome::Changed);
+    Ok(())
+}
+
+#[test]
+fn one_scan_of_everything_visits_each_entry_once() -> Checked {
+    let cache = ByteCacheBuilder::new(4 << 20).average_entry(16);
+    let cache = cache.shards(1).build()?;
+    for id in 0..20_000_u32 {
+        stored(plain(&cache, &id.to_le_bytes(), b"v"))?;
+    }
+    let mut visits = std::collections::HashMap::new();
+    let end = cache.scan(Cursor::START, usize::MAX, |key, _| {
+        *visits.entry(key.to_vec()).or_insert(0) += 1;
+        true
+    });
+    assert_eq!(end, None);
+    assert_eq!(visits.len(), cache.len());
+    assert!(visits.values().all(|visits| *visits == 1));
     Ok(())
 }
 

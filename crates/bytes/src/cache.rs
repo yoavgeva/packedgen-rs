@@ -195,7 +195,8 @@ impl<S> ByteCache<S> {
         self.largest
     }
 
-    /// Removes every entry, one shard at a time.
+    /// Removes every entry, one shard at a time, and makes every
+    /// [`Vacancy`](crate::Vacancy) seen before fail.
     ///
     /// # Examples
     ///
