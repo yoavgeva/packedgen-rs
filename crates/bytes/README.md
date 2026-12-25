@@ -10,9 +10,9 @@ wants its hot values in memory.
 - Entries lie side by side in one block of memory, with no allocation for
   each. An overwrite that fits reuses the entry's place.
 - Eviction is S3-FIFO with TinyLFU's counts of how often each key comes back,
-  so a scan of cold keys doesn't push out the hot ones. With the
-  default number of shards this holds up to the largest entry, if the memory
-  is at least 14 times as large.
+  so a scan of cold keys doesn't push out the hot ones. With the default
+  number of shards this holds up to the largest entry, if the memory is at
+  least 14 times as large.
 - All of it is safe Rust. There is no background thread and no state outside
   the cache, so one process can own many of them.
 
@@ -74,6 +74,53 @@ fn main() -> Result<(), packedgen_bytes::OutOfMemory> {
   `scan` removes them in steps of bounded work.
 - **Rebuild to resize.** The memory is fixed when the cache is built.
   Versions, vacancies, and cursors mean nothing to the new cache.
+
+## Speed and memory
+
+Million operations per second of eight threads on an Apple M4 Max, with a
+million entries of 24-byte keys and 64-byte values, in Rust's default release
+settings. The other two caches keep each key and value in its own allocation,
+and every read copies its value out.
+
+| | packedgen-bytes | `ShardedCache` | `quick_cache` 0.7 |
+|---|---:|---:|---:|
+| Reads that hit | 104 | 56 | 57 |
+| Reads that miss | 463 | 462 | 111 |
+| Overwrites | 54 | 21 | 20 |
+| Nine hits per overwrite | 93 | 48 | 45 |
+| New keys into a full cache | 26 | 16 | 20 |
+| Zipf reads, an insert per miss | 70 | 46 | 38 |
+
+- With `lto = "fat"` and one codegen unit, `ShardedCache` reads faster. The
+  lead on hits is then 35%, and misses are 15% slower than there.
+- With 1 KB values, hits are 18% slower than in `ShardedCache`, or 23% with
+  those settings: a read copies word by word, which safe Rust requires here.
+  Overwrites and inserts are still more than 50% faster.
+- Linux in a virtual machine on this computer shows the same, except that
+  inserts of new keys lead by 32%.
+
+Bytes per entry of a full cache, everything it requested included. What the
+allocator adds to each allocation of the other two is left out.
+
+| Value | packedgen-bytes | `ShardedCache` | `quick_cache` 0.7 |
+|---:|---:|---:|---:|
+| 16 | 68 | 118 | 195 |
+| 64 | 117 | 166 | 243 |
+| 256 | 311 | 358 | 435 |
+| 1,024 | 1,083 | 1,126 | 1,203 |
+
+With room for the same number of entries, the hit rate on eight replays of the
+OLTP, P3, DS1, and S3 traces is at most 1.4 points below `ShardedCache`'s, and
+between 0.6 points below and 4.6 above `quick_cache`'s. In the same memory,
+more entries fit.
+
+To repeat it:
+
+```text
+cargo run --release -p packedgen-research --example byte_cache_compare -- 8 64 1000000
+cargo run --release -p packedgen-research --example byte_cache_memory
+cargo run --release -p packedgen-research --example hit_ratio_sim -- arc:OLTP.lis 2000 0 7 bytes sharded quick
+```
 
 ## Limits
 
