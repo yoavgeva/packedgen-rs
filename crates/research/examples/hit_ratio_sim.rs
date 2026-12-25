@@ -1248,42 +1248,62 @@ impl Session for ClockModel {
     }
 }
 
-struct ByteSession(ByteCache);
+type FixedHasher = BuildHasherDefault<DefaultHasher>;
+
+struct ByteSession {
+    cache: ByteCache<FixedHasher>,
+    value: Vec<u8>,
+}
 
 impl ByteSession {
-    /// A `ByteCache` with memory for `entries` records of this trace: it is
-    /// sized in bytes, so grow the budget until that many stay.
+    /// The memory for which it is worth measuring a `ByteCache`: the least it
+    /// takes is 64 KiB.
+    const MIN_MEMORY: usize = 128 << 10;
+
+    /// A `ByteCache` that keeps up to `entries` records. It is sized in bytes,
+    /// so this looks for the budget that keeps as many, or up to one in a
+    /// hundred fewer. Records are padded where it would be too small.
     fn new(entries: usize) -> Self {
-        let mut memory = entries * 56;
-        loop {
-            let cache = Self::with_memory(memory);
+        let record = (Self::MIN_MEMORY / entries).max(56);
+        let mut memory = record * entries;
+        for _ in 0..20 {
+            let mut session = Self::with_memory(memory, record);
             for id in 0..u64::try_from(entries * 3).expect("entries fit u64") {
-                cache
-                    .0
-                    .insert(&key(!id), &id.to_le_bytes(), Options::default());
+                session.write(!id);
             }
-            let resident = cache.resident();
-            if resident >= entries {
-                return Self::with_memory(memory);
+            let resident = session.resident();
+            if resident > entries {
+                memory -= (resident - entries) * record;
+            } else if (entries - resident) * 100 > entries {
+                memory += (entries - resident) * record / 2;
+            } else {
+                break;
             }
-            memory += ((entries - resident) * 32).max(512);
         }
+        Self::with_memory(memory, record)
     }
 
-    fn with_memory(memory: usize) -> Self {
-        let builder = ByteCacheBuilder::new(memory).average_entry(36);
-        Self(builder.largest_entry(256).build().expect("memory"))
+    fn with_memory(memory: usize, record: usize) -> Self {
+        let builder = ByteCacheBuilder::new(memory).average_entry(record - 20);
+        let builder = builder.largest_entry(record.max(256));
+        Self {
+            cache: builder
+                .hasher(FixedHasher::default())
+                .build()
+                .expect("memory"),
+            value: vec![0; record - 48],
+        }
     }
 }
 
 impl Session for ByteSession {
     fn read(&mut self, id: u64) -> bool {
-        let mut value = Vec::with_capacity(8);
-        let hit = self.0.get(&key(id), 0, &mut value).is_hit();
+        let mut value = Vec::with_capacity(self.value.len());
+        let hit = self.cache.get(&key(id), 0, &mut value).is_hit();
         if hit {
             assert_eq!(
-                value,
-                id.to_le_bytes(),
+                value.first_chunk(),
+                Some(&id.to_le_bytes()),
                 "cache returned another key's value"
             );
         } else {
@@ -1293,12 +1313,12 @@ impl Session for ByteSession {
     }
 
     fn write(&mut self, id: u64) {
-        self.0
-            .insert(&key(id), &id.to_le_bytes(), Options::default());
+        self.value[..8].copy_from_slice(&id.to_le_bytes());
+        self.cache.insert(&key(id), &self.value, Options::default());
     }
 
     fn resident(&self) -> usize {
-        self.0.len()
+        self.cache.len()
     }
 }
 
