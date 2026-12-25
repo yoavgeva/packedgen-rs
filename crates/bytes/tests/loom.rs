@@ -18,6 +18,8 @@ mod queues;
 mod ring;
 #[path = "../src/shard.rs"]
 mod shard;
+#[path = "../src/sketch.rs"]
+mod sketch;
 #[path = "../src/space.rs"]
 mod space;
 #[path = "../src/table.rs"]
@@ -153,6 +155,7 @@ use entry::{Entry, Header};
 use ghost::Ghost;
 use queues::Queues;
 use shard::Shard;
+use sketch::Sketch;
 use space::Space;
 use sync::AtomicU64;
 use table::{Search, Table};
@@ -196,7 +199,13 @@ fn parts(buckets: usize, words: usize) -> (Box<[Bucket]>, Box<[AtomicU64]>) {
 
 /// A writer whose main ring has `main` words, and no probation.
 fn writer(main: usize) -> Writer {
-    Writer::new(Queues::new(main, 0, 30, Ghost::default()))
+    Writer::new(Queues::new(
+        main,
+        0,
+        30,
+        Ghost::default(),
+        Sketch::default(),
+    ))
 }
 
 /// A shard of two buckets whose main ring has `main` words.

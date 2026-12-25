@@ -43,7 +43,8 @@ pub struct Memory {
     pub entries: usize,
     /// The table that finds them.
     pub table: usize,
-    /// The eviction policy's memory of evicted keys.
+    /// What the eviction policy remembers of keys: how often each came, and
+    /// which it evicted lately.
     pub history: usize,
     /// The shards' fixed state.
     pub fixed: usize,

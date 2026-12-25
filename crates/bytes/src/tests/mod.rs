@@ -6,6 +6,7 @@ mod entry;
 mod ghost;
 mod queues;
 mod ring;
+mod sketch;
 mod space;
 mod table;
 mod words;

@@ -8,6 +8,7 @@ use crate::entry::{FIXED_WORDS, MAX_KEY, MAX_VALUE};
 use crate::ghost::Ghost;
 use crate::queues::Queues;
 use crate::shard::Shard;
+use crate::sketch::Sketch;
 use crate::sync::zeroed;
 use crate::writer::Writer;
 use crate::{ByteCache, DefaultHashBuilder};
@@ -24,14 +25,21 @@ const LEAST_PER_SHARD: usize = 6;
 /// The least memory of a shard. Its fixed parts take about 1 KiB.
 const MIN_SHARD: usize = 8 << 10;
 /// The bytes of an entry besides its key and value: its header, half a word
-/// lost to rounding each of them, its share of the table, and its fingerprint.
-const OVERHEAD: usize = FIXED_WORDS * 8 + 7 + TABLE_BYTES + 2;
+/// lost to rounding each of them, its share of the table, one byte of
+/// fingerprints, and four of counters.
+const OVERHEAD: usize = FIXED_WORDS * 8 + 7 + TABLE_BYTES + 1 + 4;
 /// A 64-byte bucket for ten slots, four fifths of them used.
 const TABLE_BYTES: usize = 8;
 /// The most words that a slot's place can reach.
 const MAX_WORDS: usize = (u32::MAX - 1) as usize;
-/// The share of the entries' room that new entries wait in: one in this many.
-const PROBATION: usize = 10;
+/// The share of the entries' room that new entries wait in: one in this many,
+/// or more where the largest entry needs it...
+const PROBATION: usize = 20;
+/// ...but at most one in this many.
+const MOST_PROBATION: usize = 8;
+/// The table remembers the fingerprint of one evicted key for this many
+/// entries.
+const GHOST: usize = 2;
 
 /// The memory for a cache could not be allocated.
 ///
@@ -245,13 +253,18 @@ impl<S> ByteCacheBuilder<S> {
         // Five slots for every four entries, in at least two buckets.
         let buckets = entries.saturating_mul(5).div_ceil(4 * SLOTS).max(2);
         let table = buckets.saturating_mul(size_of::<Bucket>());
-        let fixed = table.saturating_add(entries.saturating_mul(2));
-        let words = parts(memory.saturating_sub(fixed), size_of::<u64>());
+        let fixed = table
+            .saturating_add(Ghost::bytes_for(entries / GHOST))
+            .saturating_add(Sketch::bytes_for(entries));
+        let words = parts(memory.saturating_sub(fixed), size_of::<u64>()).min(MAX_WORDS);
+        // Rounding the key and the value up, and the deadline, take one each.
+        let largest = largest.div_ceil(8).saturating_add(FIXED_WORDS + 2);
         Plan {
             shards,
             buckets,
-            words: words.min(MAX_WORDS),
-            remembered: entries,
+            words,
+            probation: largest.clamp(words / PROBATION, words / MOST_PROBATION),
+            entries,
         }
     }
 }
@@ -271,8 +284,10 @@ struct Plan {
     shards: usize,
     buckets: usize,
     words: usize,
-    /// The fingerprints of evicted keys to keep.
-    remembered: usize,
+    /// The words that new entries wait in.
+    probation: usize,
+    /// The entries that the shard is meant to hold.
+    entries: usize,
 }
 
 impl Plan {
@@ -284,9 +299,9 @@ impl Plan {
         buckets.extend((0..self.buckets).map(|_| Bucket::new()));
         // Past nine tenths, more and more keys find both of their buckets full.
         let most = self.buckets.saturating_mul(SLOTS * 9) / 10;
-        let probation = self.words / PROBATION;
-        let ghost = Ghost::new(self.remembered).ok_or(OutOfMemory)?;
-        let writer = Writer::new(Queues::new(self.words, probation, most, ghost));
+        let ghost = Ghost::new(self.entries / GHOST).ok_or(OutOfMemory)?;
+        let sketch = Sketch::new(self.entries).ok_or(OutOfMemory)?;
+        let writer = Writer::new(Queues::new(self.words, self.probation, most, ghost, sketch));
         Ok(Shard::new(
             buckets.into_boxed_slice(),
             zeroed(self.words).ok_or(OutOfMemory)?,

@@ -136,7 +136,7 @@ fn stays_through_a_scan(cache: &ByteCache, value: &[u8]) -> f64 {
 fn a_scan_leaves_the_read_entries_whatever_limits_the_cache() -> Checked {
     // With 16 bytes for each entry, the memory is the limit. With 128, the
     // table is.
-    for average in [16, 40, 128, 1_024] {
+    for average in [8, 16, 24, 32, 40, 48, 64, 128, 1_024] {
         let builder = ByteCacheBuilder::new(2 << 20).average_entry(average);
         let left = stays_through_a_scan(&builder.shards(1).build()?, &[7; 8]);
         assert!(left > 0.9, "average {average}: {left:.3} of the read keys");
@@ -152,5 +152,33 @@ fn a_scan_leaves_the_read_entries_up_to_the_largest_size() -> Checked {
         println!("{value} {left:.3}");
         assert!(left > 0.0, "{value} bytes: {left:.3} of the read keys");
     }
+    Ok(())
+}
+
+#[test]
+fn a_key_that_keeps_coming_back_takes_an_unread_entrys_place() -> Checked {
+    let cache = ByteCacheBuilder::new(256 << 10).average_entry(16);
+    let cache = cache.shards(1).build()?;
+    let mut fresh = 0;
+    while cache.stats().evictions < 5_000 {
+        insert(&cache, fresh, &[1; 8]);
+        fresh += 1;
+    }
+    let capacity = u64::try_from(cache.len()).unwrap_or(0);
+    // It returns long after its fingerprint is gone, so only its count tells
+    // it from the keys that come once.
+    let regular = u64::MAX;
+    for _ in 0..8 {
+        insert(&cache, regular, &[1; 8]);
+        for _ in 0..2 * capacity {
+            insert(&cache, fresh, &[1; 8]);
+            fresh += 1;
+        }
+    }
+    let stays = cache.info(&regular.to_le_bytes(), 0).is_hit();
+    assert!(
+        stays,
+        "a key that came 8 times left for keys that came once"
+    );
     Ok(())
 }

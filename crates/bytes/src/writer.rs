@@ -4,7 +4,7 @@ use std::hash::BuildHasher;
 use std::sync::atomic::Ordering::Release;
 
 use crate::entry::{Entry, Header};
-use crate::queues::{Queues, Standing};
+use crate::queues::Queues;
 use crate::space::Space;
 use crate::sync::fence;
 use crate::table::{Slot, Table};
@@ -69,7 +69,7 @@ impl Writer {
         }
         // The old value is out of date, so it goes even if the new one can't
         // come.
-        let was = found.map_or_else(Standing::default, |slot| self.queues.discard(table, slot));
+        let was = found.map(|slot| self.queues.discard(table, slot));
         let place = header.and_then(|header| {
             let words = header.words();
             self.queues.make_place(space, write.hash, words, was)
@@ -82,7 +82,8 @@ impl Writer {
         // sees the version of the bucket that entry left.
         fence(Release);
         write.store(table, place, header, version);
-        self.queues.enter(table, write.hash, place, was);
+        self.queues
+            .enter(table, write.hash, place, was.unwrap_or_default());
         Outcome::Stored(Version(version))
     }
 

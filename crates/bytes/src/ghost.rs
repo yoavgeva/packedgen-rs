@@ -20,6 +20,11 @@ impl Ghost {
             .ok()
     }
 
+    /// The bytes that `lanes` fingerprints take.
+    pub(crate) fn bytes_for(lanes: usize) -> usize {
+        lanes.saturating_mul(size_of::<u16>())
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         size_of_val(&*self.0)
     }

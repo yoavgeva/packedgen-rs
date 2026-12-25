@@ -15,8 +15,8 @@
 //!   [`Vacancy`], and a write with it fails if the key was written or removed
 //!   since, so a slow read from disk can't bring back an old value.
 //! - **A deadline can change** without the value or its version.
-//! - **Eviction is S3-FIFO**, which keeps a scan of cold keys from pushing out
-//!   the hot ones.
+//! - **Eviction is S3-FIFO** with the counts of `TinyLFU`: how often each
+//!   key comes back, so a scan of cold keys doesn't push out the hot ones.
 //! - **There is no unsafe code**, no background thread, and no state outside
 //!   the cache.
 //!
@@ -55,6 +55,7 @@ mod reads;
 mod ring;
 mod scan;
 mod shard;
+mod sketch;
 mod space;
 mod stats;
 mod sync;

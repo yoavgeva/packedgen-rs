@@ -4,6 +4,7 @@ use std::hash::BuildHasher;
 
 use crate::entry::{Entry, KeyPart};
 use crate::ring::Ring;
+use crate::sketch::Sketch;
 use crate::space::{Space, hash_of_entry};
 
 /// Entries evicted together, so that the loads of their buckets overlap.
@@ -66,6 +67,7 @@ pub(crate) fn victims<S: BuildHasher>(
     space: &Space<'_, S>,
     mut ring: Ring,
     part: &mut KeyPart,
+    counts: &Sketch,
 ) -> impl Iterator<Item = Victim> + use<S> {
     let mut victims = [Victim::default(); BATCH];
     let table = &space.table;
@@ -88,6 +90,7 @@ pub(crate) fn victims<S: BuildHasher>(
         if !entry.is_dead() {
             let hash = hash_of_entry(space.hasher, entry, part);
             loaded ^= table.touch(hash);
+            counts.touch(hash);
             victim.hash = Some(hash);
         }
         words = words.wrapping_add(victim.words);

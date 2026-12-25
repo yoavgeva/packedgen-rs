@@ -9,7 +9,8 @@ wants its hot values in memory.
   is large.
 - Entries lie side by side in one block of memory, with no allocation for
   each. An overwrite that fits reuses the entry's place.
-- Eviction is S3-FIFO, so a scan of cold keys doesn't push out the hot ones.
+- Eviction is S3-FIFO with TinyLFU's counts of how often each key comes back,
+  so a scan of cold keys doesn't push out the hot ones.
   This holds for entries up to a tenth of a shard, which by default is more
   than the largest entry.
 - All of it is safe Rust. There is no background thread and no state outside

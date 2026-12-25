@@ -6,6 +6,10 @@
 //! and its fingerprint remembered, and if the key returns soon it enters main
 //! at once. Main is a clock: an entry read since the hand last passed re-enters
 //! at the tail.
+//!
+//! As in `TinyLFU`, a sketch also counts how often each key comes back. A key
+//! enters main unread only if it was counted as often as those that main
+//! evicts, and one counted clearly more often enters it from probation.
 
 use std::hash::BuildHasher;
 use std::sync::atomic::Ordering::Release;
@@ -14,16 +18,22 @@ use crate::batch::{Budget, Need, Victim, victims};
 use crate::entry::KeyPart;
 use crate::ghost::Ghost;
 use crate::ring::Ring;
+use crate::sketch::Sketch;
 use crate::space::Space;
 use crate::sync::fence;
 use crate::table::{Slot, Table};
 
 /// The reads that move an entry from probation to main.
 const PROMOTION: u32 = 2;
+/// An unread entry leaving probation goes to main instead if its key was
+/// counted more than this above the keys that main evicts.
+const MARGIN: u32 = 2;
 /// Batches that one write evicts to stay under the most entries. Words that
 /// removed entries left can fill all of them. The write then goes on anyway:
 /// the table has room for some more entries, and the next writes catch up.
 const MAX_BATCHES: usize = 16;
+/// The entries that the average count of main's victims spans.
+const VICTIMS: u32 = 16;
 
 /// What a shard counted since it was built.
 #[derive(Clone, Copy, Debug, Default)]
@@ -37,6 +47,10 @@ pub(crate) struct Queues {
     probation: Ring,
     main: Ring,
     ghost: Ghost,
+    sketch: Sketch,
+    /// The average count of the keys that main evicted lately, times
+    /// [`VICTIMS`].
+    victim_counts: u32,
     entries: usize,
     max_entries: usize,
     /// Whether main has never been full: until then, entries skip probation.
@@ -62,11 +76,19 @@ enum Lane {
 impl Queues {
     /// Queues over a region of `words` words, `probation` of them for the
     /// probation ring.
-    pub(crate) fn new(words: usize, probation: usize, max_entries: usize, ghost: Ghost) -> Self {
+    pub(crate) fn new(
+        words: usize,
+        probation: usize,
+        max_entries: usize,
+        ghost: Ghost,
+        sketch: Sketch,
+    ) -> Self {
         Self {
             probation: Ring::new(0, probation),
             main: Ring::new(probation, words),
             ghost,
+            sketch,
+            victim_counts: 0,
             entries: 0,
             max_entries: max_entries.max(1),
             filling: true,
@@ -94,7 +116,7 @@ impl Queues {
     }
 
     pub(crate) fn ghost_bytes(&self) -> usize {
-        self.ghost.bytes()
+        self.ghost.bytes().saturating_add(self.sketch.bytes())
     }
 
     /// The words of the largest entry the shard takes: a quarter of main, so
@@ -109,6 +131,8 @@ impl Queues {
         self.probation = Ring::new(0, probation);
         self.main = Ring::new(probation, probation.wrapping_add(main));
         self.ghost.clear();
+        self.sketch.clear();
+        self.victim_counts = 0;
         self.entries = 0;
         self.filling = true;
     }
@@ -162,23 +186,23 @@ impl Queues {
         }
     }
 
-    /// Finds room for a new entry of `words` words, in the ring it belongs in.
+    /// Finds room for an entry of `words` words, in the ring it belongs in:
+    /// for a key that missed, or for one whose entry `was` there.
     pub(crate) fn make_place(
         &mut self,
         space: &Space<'_, impl BuildHasher>,
         hash: u64,
         words: usize,
-        was: Standing,
+        was: Option<Standing>,
     ) -> Option<usize> {
+        let to_main = was.map_or_else(|| self.returns(hash), |was| was.in_main);
         let mut budget = Budget::new(words);
         for _ in 0..MAX_BATCHES {
             if self.entries < self.max_entries {
                 break;
             }
             self.filling = false;
-            // As with room: probation gives way while it holds its share.
-            let probation = self.probation.entries().saturating_mul(10) >= self.entries;
-            let lane = if probation {
+            let lane = if self.probation_has_its_share() {
                 Lane::Probation
             } else {
                 Lane::Main
@@ -186,10 +210,7 @@ impl Queues {
             self.evict(space, lane, Need::Slot, &mut budget);
         }
         self.filling &= self.main.fits(words);
-        let to_main = self.filling
-            || was.in_main
-            || words > self.probation.capacity()
-            || self.ghost.recall(hash);
+        let to_main = to_main || self.filling || words > self.probation.capacity();
         let lane = if to_main { Lane::Main } else { Lane::Probation };
         self.make_room(space, lane, words, &mut budget);
         self.ring(lane).push(words)
@@ -214,6 +235,14 @@ impl Queues {
         }
     }
 
+    /// Whether probation holds as large a part of the entries as it has of the
+    /// room. It then gives way first.
+    fn probation_has_its_share(&self) -> bool {
+        let room = self.probation.capacity();
+        let all = room.saturating_add(self.main.capacity());
+        self.probation.entries().saturating_mul(all) >= self.entries.saturating_mul(room)
+    }
+
     /// Whether a quarter of main holds nothing: then every entry leaving
     /// probation goes there, and main's hand moves entries on rather than
     /// evicting them, which closes the gaps that removed ones left.
@@ -235,21 +264,21 @@ impl Queues {
         // for one, which must not let the others in unread.
         let sparse = self.main_is_sparse();
         let ring = *self.ring(lane);
-        for victim in victims(space, ring, &mut self.part) {
+        for victim in victims(space, ring, &mut self.part, &self.sketch) {
             // Entries that were read go only as far as they must.
             if budget.is_spent() && self.has(lane, need) {
                 return;
             }
-            let slot = victim
+            let listed = victim
                 .hash
-                .and_then(|hash| space.table.find_place(hash, victim.place));
-            let Some(slot) = slot else {
+                .and_then(|hash| Some((space.table.find_place(hash, victim.place)?, hash)));
+            let Some((slot, hash)) = listed else {
                 self.ring(lane).pop(victim.words, true);
                 continue;
             };
             let stays = !budget.is_spent()
                 && !is_expired(&space.table, slot, space.now)
-                && (was_read(&space.table, lane, slot) || sparse);
+                && (self.stays(&space.table, lane, slot, hash) || sparse);
             if !stays {
                 self.expel(space, lane, slot, &victim);
                 continue;
@@ -264,6 +293,33 @@ impl Queues {
         }
     }
 
+    /// Counts a key that missed. Returns whether it left lately, and came as
+    /// often as the keys that main evicts.
+    fn returns(&mut self, hash: u64) -> bool {
+        let count = self.sketch.increment(hash);
+        self.ghost.recall(hash) && u32::from(count) >= self.victim_count()
+    }
+
+    /// How often the keys that main evicted lately were counted, on average.
+    fn victim_count(&self) -> u32 {
+        self.victim_counts.div_ceil(VICTIMS)
+    }
+
+    /// Whether an entry was read or missed often enough to stay. In main,
+    /// that takes one of its marks, and counts it.
+    fn stays(&mut self, table: &Table<'_>, lane: Lane, slot: Slot, hash: u64) -> bool {
+        if lane == Lane::Probation {
+            let count = u32::from(self.sketch.estimate(hash));
+            return table.marks(slot) >= PROMOTION
+                || count > MARGIN.saturating_add(self.victim_count());
+        }
+        let read = table.unmark(slot);
+        if read {
+            self.sketch.increment(hash);
+        }
+        read
+    }
+
     /// Takes the entry at the head of a ring out of the cache.
     fn expel<S>(&mut self, space: &Space<'_, S>, lane: Lane, slot: Slot, victim: &Victim) {
         let counts = &mut self.counts;
@@ -271,13 +327,27 @@ impl Queues {
             counts.expirations = counts.expirations.wrapping_add(1);
         } else {
             counts.evictions = counts.evictions.wrapping_add(1);
-            if let (Lane::Probation, Some(hash)) = (lane, victim.hash) {
-                self.ghost.remember(hash);
+            self.sketch.age();
+            if let Some(hash) = victim.hash {
+                self.remember(lane, hash);
             }
         }
         space.table.leave(slot);
         self.ring(lane).pop(victim.words, false);
         self.entries = self.entries.saturating_sub(1);
+    }
+
+    /// Remembers a key that a ring evicted: by its fingerprint, or by its
+    /// count in the average of main's victims.
+    fn remember(&mut self, lane: Lane, hash: u64) {
+        if lane == Lane::Probation {
+            self.ghost.remember(hash);
+            return;
+        }
+        let left = self
+            .victim_counts
+            .saturating_sub(self.victim_counts / VICTIMS);
+        self.victim_counts = left.saturating_add(self.sketch.estimate(hash).into());
     }
 
     /// Moves the entry at the head of a ring to main's tail, where there is
@@ -298,15 +368,6 @@ impl Queues {
             entry.copy_to(table.region, to);
             table.set_place(slot, to);
         });
-    }
-}
-
-/// Whether an entry was read often enough to stay. In main, that takes one of
-/// its marks.
-fn was_read(table: &Table<'_>, lane: Lane, slot: Slot) -> bool {
-    match lane {
-        Lane::Probation => table.marks(slot) >= PROMOTION,
-        Lane::Main => table.unmark(slot),
     }
 }
 
