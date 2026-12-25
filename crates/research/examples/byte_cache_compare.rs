@@ -205,7 +205,7 @@ impl Case<'_> {
             let start = &start;
             let run = |thread| scope.spawn(move || self.run(store, thread, start));
             let threads: Vec<_> = (0..self.threads).map(run).collect();
-            let done = threads.into_iter().map(|thread| thread.join());
+            let done = threads.into_iter().map(thread::ScopedJoinHandle::join);
             done.map(|done| done.expect("a thread's operations")).sum()
         });
         done as f64 / PERIOD.as_secs_f64() / 1e6
