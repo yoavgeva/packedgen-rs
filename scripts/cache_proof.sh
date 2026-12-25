@@ -89,20 +89,24 @@ soak() {
     concurrent_reclamation_and_rebuild_soak -- --ignored --nocapture
 }
 
-# Runs one test under Miri by its exact name. A name that matches no test,
-# as after a rename, fails rather than passing with no test run.
-miri_exact() {
-  local flags="$1"
-  shift
+# Runs a command that selects one test by its exact name. A name that matches
+# no test, as after a rename, fails rather than passing with no test run.
+one_test() {
   local log
   log="$(mktemp)"
-  MIRIFLAGS="$flags" cargo +nightly miri test -p packedgen-research "$@" -- --exact 2>&1 | tee "$log"
+  "$@" 2>&1 | tee "$log"
   if ! grep -Eq 'test result: .*[^0-9]1 passed;' "$log"; then
-    printf 'no test ran under Miri for: %s\n' "$*" >&2
+    printf 'not one test ran for: %s\n' "$*" >&2
     rm "$log"
     return 1
   fi
   rm "$log"
+}
+
+miri_exact() {
+  local flags="$1"
+  shift
+  one_test env MIRIFLAGS="$flags" cargo +nightly miri test -p packedgen-research "$@" -- --exact
 }
 
 miri_focused() {
@@ -167,10 +171,10 @@ sanitizers() {
   target="${PACKEDGEN_SANITIZER_TARGET:-$(rustc +nightly -vV | awk '/^host:/ { print $2 }')}"
   RUSTFLAGS="-Zsanitizer=address" RUSTDOCFLAGS="-Zsanitizer=address" \
     cargo +nightly test --target "$target" -p packedgen-research --test direct_packed_cache -- --test-threads=1
-  RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" \
+  one_test env RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" \
     cargo +nightly test -Zbuild-std --target "$target" -p packedgen-research \
     --test direct_packed_cache concurrent_replacement_and_pinned_reads_stay_valid -- --exact
-  RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" \
+  one_test env RUSTFLAGS="$tsan" RUSTDOCFLAGS="$tsan" \
     cargo +nightly test -Zbuild-std --target "$target" -p packedgen-research --features prepared-keys \
     --test direct_packed_cache \
     concurrent_prepared_replacement_batches_recycle_without_lost_values -- --exact
