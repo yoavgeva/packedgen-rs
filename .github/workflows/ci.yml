@@ -32,7 +32,7 @@ jobs:
           # gxhash deliberately refuses to compile unless the target enables
           # the AES/SSE2 instructions required by its explicit opt-in feature.
           RUSTFLAGS: -C target-cpu=native
-        run: cargo check -p packedgen -p packedgen-research --all-targets --all-features
+        run: cargo check -p packedgen -p packedgen-bytes -p packedgen-research --all-targets --all-features
       - name: Check the paper-reference crate's stable feature set
         run: cargo check -p packedgen-opthash --all-targets
       - name: Check the no-std core as an rlib
@@ -168,7 +168,7 @@ jobs:
         include:
           - name: default features
             key: default
-            packages: -p packedgen -p packedgen-research
+            packages: -p packedgen -p packedgen-bytes -p packedgen-research
             features: ""
           - name: prepared keys and diagnostics
             key: prepared

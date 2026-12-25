@@ -6,7 +6,8 @@
 //! `file:PATH` (one key per line), or `arc:PATH` (an ARC-paper `.lis` trace,
 //! whose `START COUNT ...` lines each read `COUNT` consecutive blocks). For
 //! file traces, `OPERATIONS` of zero replays the whole file. POLICY defaults to every policy: `packed`, `packed-doorkeeper`,
-//! `packed-adaptive`, `packed-tiered`, `sharded` (`ShardedCache`), `quick`,
+//! `packed-adaptive`, `packed-tiered`, `sharded` (`ShardedCache`), `bytes`
+//! (`packedgen-bytes`' `ByteCache`), `quick`,
 //! `quick-sync` (`QuickCache`'s sharded cache), `lru`, `opt`, and the reference
 //! models `model-clock`, `model-s3clock`, `model-s3fifo`, `model-quick`
 //! (`QuickCache` 0.7's policy), and `model-tinylfu` (W-TinyLFU). One CSV row is
@@ -32,6 +33,7 @@ use std::hash::{BuildHasherDefault, DefaultHasher};
 use std::ops::Range;
 
 use packedgen::{ShardedCache, ShardedCacheBuilder};
+use packedgen_bytes::{ByteCache, ByteCacheBuilder, Options};
 use packedgen_research::{CacheConfig, DirectCacheGuard, DirectPackedCache};
 use quick_cache::Weighter;
 use quick_cache::unsync::{Cache as QuickCache, DefaultLifecycle};
@@ -42,12 +44,13 @@ const CHARGE: u64 = 32 + VALUE_BYTES;
 const REFRESH_INTERVAL: usize = 512;
 const MAINTENANCE_INTERVAL: usize = 4096;
 const OCCUPANCY_STRIDE: usize = 64;
-const ALL_POLICIES: [&str; 14] = [
+const ALL_POLICIES: [&str; 15] = [
     "packed",
     "packed-doorkeeper",
     "packed-adaptive",
     "packed-tiered",
     "sharded",
+    "bytes",
     "quick",
     "quick-sync",
     "lru",
@@ -1245,8 +1248,83 @@ impl Session for ClockModel {
     }
 }
 
+type FixedHasher = BuildHasherDefault<DefaultHasher>;
+
+struct ByteSession {
+    cache: ByteCache<FixedHasher>,
+    value: Vec<u8>,
+}
+
+impl ByteSession {
+    /// The memory for which it is worth measuring a `ByteCache`: the least it
+    /// takes is 64 KiB.
+    const MIN_MEMORY: usize = 128 << 10;
+
+    /// A `ByteCache` that keeps up to `entries` records. It is sized in bytes,
+    /// so this looks for the budget that keeps as many, or up to one in a
+    /// hundred fewer. Records are padded where it would be too small.
+    fn new(entries: usize) -> Self {
+        let record = (Self::MIN_MEMORY / entries).max(56);
+        let mut memory = record * entries;
+        for _ in 0..20 {
+            let mut session = Self::with_memory(memory, record);
+            for id in 0..u64::try_from(entries * 3).expect("entries fit u64") {
+                session.write(!id);
+            }
+            let resident = session.resident();
+            if resident > entries {
+                memory -= (resident - entries) * record;
+            } else if (entries - resident) * 100 > entries {
+                memory += (entries - resident) * record / 2;
+            } else {
+                break;
+            }
+        }
+        Self::with_memory(memory, record)
+    }
+
+    fn with_memory(memory: usize, record: usize) -> Self {
+        let builder = ByteCacheBuilder::new(memory).average_entry(record - 20);
+        let builder = builder.largest_entry(record.max(256));
+        Self {
+            cache: builder
+                .hasher(FixedHasher::default())
+                .build()
+                .expect("memory"),
+            value: vec![0; record - 48],
+        }
+    }
+}
+
+impl Session for ByteSession {
+    fn read(&mut self, id: u64) -> bool {
+        let mut value = Vec::with_capacity(self.value.len());
+        let hit = self.cache.get(&key(id), 0, &mut value).is_hit();
+        if hit {
+            assert_eq!(
+                value.first_chunk(),
+                Some(&id.to_le_bytes()),
+                "cache returned another key's value"
+            );
+        } else {
+            self.write(id);
+        }
+        hit
+    }
+
+    fn write(&mut self, id: u64) {
+        self.value[..8].copy_from_slice(&id.to_le_bytes());
+        self.cache.insert(&key(id), &self.value, Options::default());
+    }
+
+    fn resident(&self) -> usize {
+        self.cache.len()
+    }
+}
+
 fn run_policy(policy: &str, trace: &Trace, entries: usize) -> Outcome {
     match policy {
+        "bytes" => replay(trace, &mut ByteSession::new(entries)),
         "quick" => run_quick(trace, entries),
         "quick-sync" => replay(
             trace,
