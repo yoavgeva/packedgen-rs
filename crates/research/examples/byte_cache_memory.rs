@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use packedgen::ShardedCache;
 use packedgen_bytes::{ByteCacheBuilder, Options};
-use quick_cache_latest::sync::Cache as QuickCache;
+use quick_cache::sync::Cache as QuickCache;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]

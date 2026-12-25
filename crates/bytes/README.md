@@ -83,8 +83,10 @@ fn main() -> Result<(), packedgen_bytes::OutOfMemory> {
   it. It moves at most 256 KiB of other entries, or eight times its own size,
   and evicts as many as it needs room for: tens of thousands if a megabyte
   replaces tiny ones, which takes about a millisecond.
-- About one key in a million is evicted before the cache is full, because both
-  of its buckets in the hash table are.
+- A few keys are evicted before the cache is full: about one in a million
+  because both of its buckets in the hash table are full, and more where a
+  shard holds only hundreds of entries, as some shards then fill up first. With
+  1 KB values and the cache nine tenths full, that is one key in 10,000.
 - 64-bit targets only.
 - A read copies its value. `ValueBuffer` lets it copy straight into memory of
   yours, such as a runtime's binary.

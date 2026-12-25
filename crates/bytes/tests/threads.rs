@@ -14,6 +14,8 @@ use packedgen_bytes::{ByteCache, ByteCacheBuilder, Condition, Cursor, Lookup, Op
 type Checked = Result<(), String>;
 
 const RUN: Duration = Duration::from_millis(700);
+/// How long a busy machine may take until a test has seen enough.
+const PATIENCE: Duration = Duration::from_secs(60);
 const WRITERS: u64 = 3;
 const READERS: u64 = 4;
 
@@ -57,13 +59,22 @@ fn cells(keys: u64) -> Vec<AtomicU64> {
     (0..keys).map(|_| AtomicU64::new(0)).collect()
 }
 
-/// Runs `work` on `threads` threads until the time is up or one fails.
-fn run(threads: u64, work: impl Fn(u64, u64) -> Checked + Sync) -> Checked {
+/// Runs `work` on `threads` threads until the time is up and the test has seen
+/// `enough`, or one fails.
+fn run(
+    threads: u64,
+    enough: impl Fn() -> bool + Sync,
+    work: impl Fn(u64, u64) -> Checked + Sync,
+) -> Checked {
     let failed = AtomicBool::new(false);
-    let end = Instant::now() + RUN;
+    let start = Instant::now();
+    let goes_on = || {
+        let time = start.elapsed();
+        time < RUN || (time < PATIENCE && !enough())
+    };
     let body = |thread: u64| {
         let mut turn = 0;
-        while !failed.load(Relaxed) && (turn % 64 != 0 || Instant::now() < end) {
+        while !failed.load(Relaxed) && (turn % 64 != 0 || goes_on()) {
             let result = work(thread, turn);
             if result.is_err() {
                 failed.store(true, Relaxed);
@@ -115,21 +126,22 @@ impl Race {
         if let Some(done) = self.done.get(index) {
             done.store(write, Release);
         }
-        self.read(key)
+        self.read(key).map(drop)
     }
 
-    /// A hit is whole and at least as new as the last finished write.
-    fn read(&self, key: u64) -> Checked {
+    /// A hit is whole and at least as new as the last finished write. Returns
+    /// whether it was one.
+    fn read(&self, key: u64) -> Result<bool, String> {
         let floor = number(self.done.get(usize::try_from(key).unwrap_or(0)));
         let mut bytes = Vec::new();
         if !self.cache.get(&key.to_le_bytes(), 0, &mut bytes).is_hit() {
-            return Ok(());
+            return Ok(false);
         }
         let write = write_of(key, &bytes, self.longest)?;
         if write < floor {
             return Err(format!("write {write} of key {key} after write {floor}"));
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -142,13 +154,23 @@ fn race(memory: usize, keys: u64, longest: u64) -> Checked {
         longest,
         done: cells(keys),
     };
-    run(WRITERS + READERS, |thread, turn| {
+    let hits = AtomicU64::new(0);
+    let enough = || hits.load(Relaxed) >= 100;
+    run(WRITERS + READERS, enough, |thread, turn| {
         if thread < WRITERS {
-            race.write(thread, turn)
-        } else {
-            race.read(mix(turn << 8 | thread) % keys)
+            return race.write(thread, turn);
         }
-    })
+        let hit = race.read(mix(turn << 8 | thread) % keys)?;
+        // Seldom, as threads that share a counter wait for each other.
+        if hit && turn.is_multiple_of(64) {
+            hits.fetch_add(1, Relaxed);
+        }
+        Ok(())
+    })?;
+    if !enough() {
+        return Err("the readers hardly ever found an entry".into());
+    }
+    Ok(())
 }
 
 #[test]
@@ -220,14 +242,15 @@ fn a_slow_fill_never_brings_an_old_value_back() -> Checked {
         }
         Ok(())
     };
-    run(WRITERS + READERS, |thread, turn| {
+    let enough = || filled.load(Relaxed) >= 100;
+    run(WRITERS + READERS, enough, |thread, turn| {
         if thread < WRITERS {
             write(thread, turn)
         } else {
             read(mix(turn << 8 | thread))
         }
     })?;
-    if filled.load(Relaxed) < 100 {
+    if !enough() {
         return Err("the readers hardly ever filled the cache".into());
     }
     Ok(())
@@ -249,7 +272,8 @@ fn conditional_writes_lose_no_update() -> Checked {
         let count = bytes.try_into().map(u64::from_le_bytes);
         Ok((count.map_err(|_| "not a counter")?, info.version))
     };
-    run(READERS, |_, _| {
+    let enough = || added.load(Relaxed) >= 100;
+    run(READERS, enough, |_, _| {
         let (count, version) = read()?;
         let condition = Condition::Unchanged(version);
         let options = Options {
@@ -261,8 +285,9 @@ fn conditional_writes_lose_no_update() -> Checked {
         }
         Ok(())
     })?;
+    let seen = enough();
     let (count, added) = (read()?.0, added.load(Relaxed));
-    if count != added || added == 0 {
+    if count != added || !seen {
         return Err(format!("{count} counted, {added} added"));
     }
     Ok(())
@@ -272,10 +297,15 @@ fn conditional_writes_lose_no_update() -> Checked {
 #[test]
 fn scans_and_clears_keep_the_count() -> Checked {
     let cache = ByteCache::new(128 << 10).map_err(|error| error.to_string())?;
-    run(4, |thread, turn| {
+    let cleared = AtomicU64::new(0);
+    let enough = || cleared.load(Relaxed) >= 10;
+    run(4, enough, |thread, turn| {
         let random = mix(turn << 8 | thread);
         match random % 500 {
-            0 => cache.clear(),
+            0 => {
+                cache.clear();
+                cleared.fetch_add(1, Relaxed);
+            }
             1 => {
                 cache.scan(Cursor::START, usize::MAX, |key, _| key.first() != Some(&0));
             }
@@ -291,6 +321,9 @@ fn scans_and_clears_keep_the_count() -> Checked {
         seen += 1;
         true
     });
+    if !enough() {
+        return Err("the cache was hardly ever cleared".into());
+    }
     if seen != cache.len() {
         return Err(format!("{seen} entries, {} counted", cache.len()));
     }

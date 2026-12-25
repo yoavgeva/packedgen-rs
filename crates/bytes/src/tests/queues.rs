@@ -155,7 +155,7 @@ fn a_scan_leaves_the_read_entries_up_to_the_largest_size() -> Checked {
 }
 
 #[test]
-fn a_key_that_keeps_coming_back_takes_an_unread_entrys_place() -> Checked {
+fn keys_that_keep_coming_back_take_the_places_of_unread_entries() -> Checked {
     let cache = ByteCacheBuilder::new(256 << 10).average_entry(16);
     let cache = cache.shards(1).build()?;
     let mut fresh = 0;
@@ -164,21 +164,23 @@ fn a_key_that_keeps_coming_back_takes_an_unread_entrys_place() -> Checked {
         fresh += 1;
     }
     let capacity = u64::try_from(cache.len()).unwrap_or(0);
-    // It returns long after its fingerprint is gone, so only its count tells
-    // it from the keys that come once.
-    let regular = u64::MAX;
+    // They return long after their fingerprints are gone, so only their counts
+    // tell them from the keys that come once. The counts are rough: a few keys
+    // share theirs with others.
+    let regular = u64::MAX - 100..u64::MAX;
     for _ in 0..8 {
-        insert(&cache, regular, &[1; 8]);
+        for key in regular.clone() {
+            insert(&cache, key, &[1; 8]);
+        }
         for _ in 0..2 * capacity {
             insert(&cache, fresh, &[1; 8]);
             fresh += 1;
         }
     }
-    let stays = cache.info(&regular.to_le_bytes(), 0).is_hit();
-    assert!(
-        stays,
-        "a key that came 8 times left for keys that came once"
-    );
+    let stay = |key: &u64| cache.info(&key.to_le_bytes(), 0).is_hit();
+    let left = regular.filter(stay).count();
+    // 72 to 93 in 60 runs, and at most 23 if no count let a key stay.
+    assert!(left > 50, "{left} of 100 keys that came 8 times are there");
     Ok(())
 }
 

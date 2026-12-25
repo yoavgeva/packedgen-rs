@@ -50,7 +50,6 @@ scc = "=3.8.5"
 stats_alloc = { version = "0.1.10", features = ["nightly"] }
 loom = "0.7.2"
 quick_cache = "=0.7.0"
-quick_cache_latest = { package = "quick_cache", version = "=0.8.0" }
 mimalloc = { version = "0.1", default-features = false }
 packedgen = { path = "../.." }
 packedgen-bytes = { path = "../bytes" }

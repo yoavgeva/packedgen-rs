@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use packedgen::ShardedCache;
 use packedgen_bytes::{ByteCache, ByteCacheBuilder, Options};
-use quick_cache_latest::sync::Cache as QuickCache;
+use quick_cache::sync::Cache as QuickCache;
 
 /// The caches that keep each key and value in an allocation of its own get
 /// one of the fastest allocators.
@@ -156,8 +156,8 @@ impl Case<'_> {
         }
     }
 
-    /// The keys that are written and read, few enough that all stay. The byte
-    /// cache drops about one in a million, whose two buckets were full.
+    /// The keys that are written and read, few enough that nearly all stay. A
+    /// shard that gets more keys than the others fills up first.
     fn present(&self) -> usize {
         self.entries * 9 / 10
     }
@@ -166,7 +166,7 @@ impl Case<'_> {
         let mut out = Vec::new();
         let keys = 0..self.present() as u64;
         let absent = keys.filter(|id| !store.read(&key(*id), &mut out)).count();
-        let all = matches!(self.workload, "churn" | "zipf") || absent * 10_000 < self.present();
+        let all = matches!(self.workload, "churn" | "zipf") || absent * 1_000 < self.present();
         assert!(all, "{absent} of the keys are absent");
     }
 
