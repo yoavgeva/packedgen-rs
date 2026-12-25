@@ -1,6 +1,7 @@
 //! Speed of `packedgen-bytes`, `ShardedCache`, and `quick_cache` as a store
 //! would use them: 24-byte keys, byte values, and every read copies its value
-//! into the caller's buffer.
+//! into the caller's buffer. Each cache is used through its fastest calls: reads
+//! that borrow the value where they can, and overwrites in place.
 //!
 //! Usage: `byte_cache_compare THREADS VALUE_BYTES ENTRIES [WORKLOAD...]`
 //!
@@ -30,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use packedgen::ShardedCache;
 use packedgen_bytes::{ByteCache, ByteCacheBuilder, Options};
-use quick_cache::sync::Cache as QuickCache;
+use quick_cache::sync::{Cache as QuickCache, EntryAction, EntryResult};
 
 /// The caches that keep each key and value in an allocation of its own get
 /// one of the fastest allocators.
@@ -44,12 +45,17 @@ const ABSENT: u64 = 1 << 50;
 const FRESH: u64 = 1 << 40;
 
 type Key = [u8; 24];
-type General = ShardedCache<Box<[u8]>, Arc<[u8]>>;
-type Quick = QuickCache<Box<[u8]>, Arc<[u8]>>;
+type General = ShardedCache<Box<[u8]>, Box<[u8]>>;
+type Quick = QuickCache<Vec<u8>, Arc<[u8]>>;
 
 trait Store: Sync {
     fn read(&self, key: &Key, out: &mut Vec<u8>) -> bool;
+    /// Writes a key that is probably absent.
     fn write(&self, key: &Key, value: &[u8]);
+    /// Writes a key that is probably present.
+    fn overwrite(&self, key: &Key, value: &[u8]) {
+        self.write(key, value);
+    }
 }
 
 impl Store for ByteCache {
@@ -62,17 +68,18 @@ impl Store for ByteCache {
     }
 }
 
-fn copied(value: Option<Arc<[u8]>>, out: &mut Vec<u8>) -> bool {
+fn copied(value: Option<&[u8]>, out: &mut Vec<u8>) -> bool {
     value.is_some_and(|value| {
         out.clear();
-        out.extend_from_slice(&value);
+        out.extend_from_slice(value);
         true
     })
 }
 
 impl Store for General {
+    /// Borrows the value from a guard, which is faster than counting it.
     fn read(&self, key: &Key, out: &mut Vec<u8>) -> bool {
-        copied(self.get(&key[..]), out)
+        copied(self.pin().get(&key[..]).map(|value| &value[..]), out)
     }
 
     fn write(&self, key: &Key, value: &[u8]) {
@@ -82,11 +89,25 @@ impl Store for General {
 
 impl Store for Quick {
     fn read(&self, key: &Key, out: &mut Vec<u8>) -> bool {
-        copied(self.get(&key[..]), out)
+        copied(self.get(&key[..]).as_deref(), out)
     }
 
     fn write(&self, key: &Key, value: &[u8]) {
         self.insert(key[..].into(), value.into());
+    }
+
+    /// Copies into the old value, which allocates nothing.
+    fn overwrite(&self, key: &Key, value: &[u8]) {
+        let found = self.entry(&key[..], None, |_, old| {
+            match Arc::get_mut(old) {
+                Some(old) if old.len() == value.len() => old.copy_from_slice(value),
+                _ => *old = value.into(),
+            }
+            EntryAction::Retain(())
+        });
+        if let EntryResult::Vacant(guard) = found {
+            drop(guard.insert(value.into()));
+        }
     }
 }
 
@@ -190,7 +211,7 @@ impl Case<'_> {
                     "hit" => _ = black_box(store.read(&key(any), &mut out)),
                     "miss" => _ = black_box(store.read(&key(ABSENT | any), &mut out)),
                     "mixed" if step % 10 != 0 => _ = black_box(store.read(&key(any), &mut out)),
-                    "upsert" | "mixed" => store.write(&key(any), &self.value),
+                    "upsert" | "mixed" => store.overwrite(&key(any), &self.value),
                     "churn" => store.write(&key(first + step as u64), &self.value),
                     _ => {
                         let key = key(trace.next().map_or(0, |id| u64::from(*id)));

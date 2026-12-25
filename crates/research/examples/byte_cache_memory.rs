@@ -21,7 +21,7 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 #[global_allocator]
 static ALLOCATOR: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
-type General = ShardedCache<Box<[u8]>, Arc<[u8]>>;
+type General = ShardedCache<Box<[u8]>, Box<[u8]>>;
 type Quick = QuickCache<Box<[u8]>, Arc<[u8]>>;
 
 fn key(id: u64) -> [u8; 24] {
@@ -79,7 +79,12 @@ fn main() {
         );
         let quick = per_entry(
             keys,
-            || Quick::new(entries),
+            || {
+                // Without this its tables grow in steps, to up to twice the size.
+                let cache = Quick::new(entries);
+                cache.reserve(entries);
+                cache
+            },
             |cache, key| cache.insert(key[..].into(), value[..].into()),
             QuickCache::len,
         );

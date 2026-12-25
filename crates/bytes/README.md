@@ -91,38 +91,42 @@ fn main() -> Result<(), packedgen_bytes::OutOfMemory> {
 
 Million operations per second of eight threads on an Apple M4 Max, with a
 million entries of 24-byte keys and 64-byte values, in Rust's default release
-settings. The other two caches keep each key and value in its own allocation,
-and every read copies its value out.
+settings. The other two caches keep each key and value in its own allocation.
+Every read copies its value out, and each cache is used through its fastest
+calls: guards in `ShardedCache`, and overwrites in place through `entry` in
+`quick_cache`.
 
 | | packedgen-bytes | `ShardedCache` | `quick_cache` 0.7 |
 |---|---:|---:|---:|
-| Reads that hit | 112 | 57 | 59 |
-| Reads that miss | 483 | 456 | 122 |
-| Overwrites | 56 | 22 | 22 |
-| Nine hits per overwrite | 95 | 50 | 48 |
-| New keys into a full cache | 26 | 18 | 21 |
-| Zipf reads, an insert per miss | 72 | 47 | 40 |
+| Reads that hit | 118 | 86 | 64 |
+| Reads that miss | 515 | 544 | 123 |
+| Overwrites of the same size | 53 | 25 | 39 |
+| Nine hits per overwrite | 96 | 66 | 57 |
+| New keys into a full cache | 25 | 18 | 22 |
+| Zipf reads, an insert per miss | 71 | 57 | 40 |
 
-- With `lto = "fat"` and one codegen unit, `ShardedCache` reads faster. The
-  lead on hits is then 30 to 46%, against 80 to 95% above, and misses are about
-  14% slower than there.
-- With 1 KB values, hits are 15 to 23% slower than in `ShardedCache`: a read
-  copies word by word, which safe Rust requires here. Overwrites are still more
-  than 50% faster, and inserts of new keys about 40%.
-- Linux in a virtual machine on this computer shows the same, except that
-  inserts of new keys lead by 32%.
+- With `lto = "fat"` and one codegen unit, hits lead `ShardedCache` by 30%
+  instead of 37%, misses are 9% slower than there, and `quick_cache` overwrites
+  nearly as fast.
+- With 1 KB values, hits are about 25% slower than in `ShardedCache`: a read
+  copies word by word, which safe Rust requires here. Nine hits per overwrite
+  are 17 to 20% slower, overwrites 40 to 46% faster, and inserts of new keys
+  about 35% faster.
+- With one thread, inserts of new keys are as fast as in the other two.
+- Overwrites that change the size are slower, and need spare memory; see
+  [Limits](#limits).
 
 Bytes per entry of a full cache of 200,000 entries, everything it requested
 included. What the allocator adds to each allocation of the other two is left
-out. `quick_cache` takes 28 bytes less with a million entries, as it grows in
-steps.
+out. The tables of `quick_cache` are reserved up front; without that they take
+up to twice their size.
 
 | Value | packedgen-bytes | `ShardedCache` | `quick_cache` 0.7 |
 |---:|---:|---:|---:|
-| 16 | 68 | 118 | 195 |
-| 64 | 117 | 166 | 243 |
-| 256 | 311 | 358 | 435 |
-| 1,024 | 1,083 | 1,126 | 1,203 |
+| 16 | 68 | 102 | 141 |
+| 64 | 117 | 150 | 189 |
+| 256 | 311 | 342 | 381 |
+| 1,024 | 1,083 | 1,110 | 1,149 |
 
 Hit rates, with room for the same number of entries, on the traces of the ARC
 paper:
@@ -135,7 +139,7 @@ paper:
   and 1.4 above `ShardedCache`, and between 2.2 below and 8.6 above
   `quick_cache`.
 
-In the same memory more entries fit: 42% more than in `ShardedCache` with
+In the same memory more entries fit: 28% more than in `ShardedCache` with
 64-byte values.
 
 To repeat it:
@@ -159,6 +163,12 @@ cargo run --release -p packedgen-research --example hit_ratio_sim -- arc:OLTP.li
   about one in a million with small values. With 1 KB values it is one in 600 up
   to 128 MiB, where a shard holds only hundreds of entries and some fill up
   first. Closer to full it is more; at eight tenths there are none.
+- An overwrite that doesn't fit the entry's place leaves a gap, which is only
+  used again when the shard's writer comes around to it. Overwrites with lengths
+  between half and one and a half times the average evicted a fifth of the keys
+  of a cache that was nine tenths full. With 30% more memory it was one in
+  fifty, and with 50% more hardly any. If your values change their size often,
+  give the cache that much more.
 - An entry has no field for a version of your own. Append it to the value.
 - 64-bit targets only.
 - A read copies its value. `ValueBuffer` lets it copy straight into memory of
