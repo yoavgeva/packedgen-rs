@@ -10,9 +10,9 @@ wants its hot values in memory.
 - Entries lie side by side in one block of memory, with no allocation for
   each. An overwrite that fits reuses the entry's place.
 - Eviction is S3-FIFO with TinyLFU's counts of how often each key comes back,
-  so a scan of cold keys doesn't push out the hot ones.
-  This holds for entries up to a tenth of a shard, which by default is more
-  than the largest entry.
+  so a scan of cold keys doesn't push out the hot ones. With the
+  default number of shards this holds up to the largest entry, if the memory
+  is at least 14 times as large.
 - All of it is safe Rust. There is no background thread and no state outside
   the cache, so one process can own many of them.
 
@@ -83,6 +83,8 @@ fn main() -> Result<(), packedgen_bytes::OutOfMemory> {
   it. It moves at most 256 KiB of other entries, or eight times its own size,
   and evicts as many as it needs room for: tens of thousands if a megabyte
   replaces tiny ones, which takes about a millisecond.
+- About one key in a million is evicted before the cache is full, because both
+  of its buckets in the hash table are.
 - 64-bit targets only.
 - A read copies its value. `ValueBuffer` lets it copy straight into memory of
   yours, such as a runtime's binary.

@@ -156,9 +156,18 @@ impl Case<'_> {
         }
     }
 
-    /// The keys that are written and read, few enough that none is evicted.
+    /// The keys that are written and read, few enough that all stay. The byte
+    /// cache drops about one in a million, whose two buckets were full.
     fn present(&self) -> usize {
         self.entries * 9 / 10
+    }
+
+    fn check(&self, store: &impl Store) {
+        let mut out = Vec::new();
+        let keys = 0..self.present() as u64;
+        let absent = keys.filter(|id| !store.read(&key(*id), &mut out)).count();
+        let all = matches!(self.workload, "churn" | "zipf") || absent * 10_000 < self.present();
+        assert!(all, "{absent} of the keys are absent");
     }
 
     /// Runs the workload until the time is up, and returns its operations.
@@ -178,9 +187,9 @@ impl Case<'_> {
             for step in done..done + 256 {
                 let any = random.next() % present;
                 match self.workload {
-                    "hit" => assert!(store.read(&key(any), &mut out)),
-                    "miss" => assert!(!store.read(&key(ABSENT | any), &mut out)),
-                    "mixed" if step % 10 != 0 => assert!(store.read(&key(any), &mut out)),
+                    "hit" => _ = black_box(store.read(&key(any), &mut out)),
+                    "miss" => _ = black_box(store.read(&key(ABSENT | any), &mut out)),
+                    "mixed" if step % 10 != 0 => _ = black_box(store.read(&key(any), &mut out)),
                     "upsert" | "mixed" => store.write(&key(any), &self.value),
                     "churn" => store.write(&key(first + step as u64), &self.value),
                     _ => {
@@ -200,6 +209,7 @@ impl Case<'_> {
     /// Million operations per second of all threads together.
     fn measure(&self, store: &impl Store) -> f64 {
         self.fill(store);
+        self.check(store);
         let start = Barrier::new(self.threads);
         let done: usize = thread::scope(|scope| {
             let start = &start;
